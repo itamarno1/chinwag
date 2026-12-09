@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Discord user-account client library (gateway, REST, cache) with no UI code"
 
 [dependencies]
+aws-lc-rs = "1.19"
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 flate2 = "1.1.11"

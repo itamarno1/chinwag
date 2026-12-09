@@ -8,6 +8,7 @@ pub mod http;
 pub mod id;
 pub mod model;
 pub mod props;
+pub mod remote_auth;
 pub mod store;
 
 pub use http::Http;

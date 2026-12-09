@@ -21,6 +21,7 @@ chinwag - a lightweight terminal client for Discord
 
 USAGE:
     chinwag              start the client
+    chinwag --login      log in again (QR code or token), e.g. to switch accounts
     chinwag --check      connect without the UI and print a short summary
     chinwag --logout     remove the saved token from the keyring
     chinwag --version    print the version
@@ -68,6 +69,7 @@ async fn main() -> Result<()> {
             println!("Saved token removed.");
             return Ok(());
         }
+        Some("--login") => {}
         Some("--check") => {
             let _guard = init_logging();
             return check().await;
@@ -97,10 +99,12 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
     login::splash(terminal, "Starting…")?;
     let props = Arc::new(ClientProperties::detect().await);
 
-    let from_env = auth::env_token();
+    let force_login = std::env::args().nth(1).as_deref() == Some("--login");
+    let from_env = if force_login { None } else { auth::env_token() };
     let persist = from_env.is_none();
     let mut token = match from_env {
         Some(t) => Some(t),
+        None if force_login => None,
         None => auth::load_token().await.unwrap_or_else(|e| {
             tracing::warn!("keyring unavailable: {e:#}");
             None
@@ -108,6 +112,7 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
     };
     let mut login_error: Option<String> = None;
     let mut entered = false;
+    let mut token_mode = false;
 
     let http = loop {
         if let Some(t) = token.take() {
@@ -117,7 +122,7 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
                 Ok(_) => break http,
                 Err(CoreError::Unauthorized) => {
                     login_error = Some(if entered {
-                        "Discord rejected that token. Check it and try again.".into()
+                        "Discord rejected that login. Try again.".into()
                     } else {
                         "The saved token no longer works. Paste a new one.".into()
                     });
@@ -129,10 +134,11 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
                 }
             }
         }
-        match login::prompt(terminal, &mut events, login_error.take()).await? {
-            Some(t) => {
-                token = Some(t);
+        match login::prompt(terminal, &mut events, props.clone(), login_error.take(), token_mode).await? {
+            Some(login) => {
+                token = Some(login.token);
                 entered = true;
+                token_mode = !login.via_qr;
             }
             None => return Ok(()),
         }

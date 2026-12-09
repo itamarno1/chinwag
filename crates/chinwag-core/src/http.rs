@@ -179,6 +179,17 @@ impl Http {
         self.empty(Method::POST, &format!("/channels/{channel}/typing"), None).await
     }
 
+    /// Exchanges a QR-login ticket for an encrypted token (unauthenticated).
+    pub async fn remote_auth_login(&self, ticket: &str) -> Result<String, Error> {
+        let body = json!({ "ticket": ticket });
+        let v: Value = self.json(Method::POST, "/users/@me/remote-auth/login", &[], Some(&body)).await?;
+        v["encrypted_token"].as_str().map(str::to_string).ok_or(Error::Api {
+            status: 200,
+            code: None,
+            message: "no encrypted_token in the response".into(),
+        })
+    }
+
     /// Marks messages up to `message` as read. `flags`/`last_viewed` are only
     /// sent when they differ from the stored read state, like the official client.
     pub async fn ack(

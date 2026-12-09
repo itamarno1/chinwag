@@ -34,4 +34,14 @@ async fn main() {
         Ok(false) => println!("probe: event stream ended unexpectedly"),
         Err(_) => println!("probe: timed out"),
     }
+
+    // QR login handshake: needs no account, stops once a code is issued.
+    let props = Arc::new(ClientProperties::new(0));
+    let (_session, mut qr) = chinwag_core::remote_auth::RemoteAuth::start(props);
+    match tokio::time::timeout(Duration::from_secs(30), qr.recv()).await {
+        Ok(Some(chinwag_core::remote_auth::RemoteAuthEvent::Qr(url))) => {
+            println!("remote auth ok: got a QR code URL ({} chars, prefix {})", url.len(), &url[..23])
+        }
+        other => println!("remote auth: unexpected {other:?}"),
+    }
 }

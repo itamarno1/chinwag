@@ -15,8 +15,9 @@ gateway and HTTP API directly and draws everything itself with
 
 Alpha. What works:
 
-- Logging in by pasting a token. The token is stored in your system keyring
-  (GNOME Keyring, KWallet or any other Secret Service provider).
+- Logging in by scanning a QR code with the Discord mobile app, or by pasting
+  a token. The token is stored in your system keyring (GNOME Keyring, KWallet
+  or any other Secret Service provider).
 - Servers, channels (hidden according to your permissions) and DMs, in
   Discord's sidebar order.
 - Reading messages: history loads as you scroll; new, edited and deleted
@@ -31,7 +32,7 @@ Alpha. What works:
   your browser.
 - Automatic reconnect and session resume.
 
-Not yet: voice, QR-code login, threads and forum channels, member list,
+Not yet: voice, captcha prompts, threads and forum channels, member list,
 reactions, image previews, desktop notifications, server folders.
 
 ## Install
@@ -51,7 +52,17 @@ cargo build --release
 
 ## Logging in
 
-On first start chinwag asks for your Discord token. One way to find it:
+On first start chinwag shows a QR code. In the Discord mobile app, open
+Settings, tap **Scan QR Code**, scan it and confirm. chinwag gets its own
+login session, just like the desktop app does.
+
+If the code doesn't fit, make the terminal at least about 80×21.
+`chinwag --login` shows the login screen again, for example to switch
+accounts, and `chinwag --logout` removes the saved token.
+
+### Logging in with a token instead
+
+Press `t` on the login screen and paste a token. One way to find yours:
 
 1. Open <https://discord.com/app> in your browser and log in.
 2. Open the developer tools (F12), go to the **Network** tab and reload.
@@ -60,9 +71,8 @@ On first start chinwag asks for your Discord token. One way to find it:
 
 Treat the token like your password: anyone who has it can use your account.
 Logging out of Discord everywhere or changing your password invalidates it.
-
-`chinwag --logout` removes the saved token. If you have no keyring, set
-`CHINWAG_TOKEN` in the environment instead (it is then not saved anywhere).
+If you have no keyring, set `CHINWAG_TOKEN` in the environment instead (it is
+then not saved anywhere).
 
 ## Keys
 
