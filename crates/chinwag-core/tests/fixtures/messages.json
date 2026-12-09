@@ -1,0 +1,21 @@
+[
+  { "id": "5001", "channel_id": "3001", "type": 0, "content": "hello **world** <@100> see <#3004> :) <:pog:123>",
+    "author": { "id": "101", "username": "alice", "global_name": "Alice" },
+    "member": { "roles": ["2000"], "nick": null },
+    "mentions": [{ "id": "100", "username": "tester", "global_name": "Tester" }],
+    "timestamp": "2026-12-10T12:00:00+00:00", "edited_timestamp": null, "attachments": [], "embeds": [] },
+  { "id": "5002", "channel_id": "3001", "type": 0, "content": "second message from the same person",
+    "author": { "id": "101", "username": "alice", "global_name": "Alice" },
+    "timestamp": "2026-12-10T12:01:00+00:00", "edited_timestamp": "2026-12-10T12:02:00+00:00",
+    "attachments": [{ "id": "9", "filename": "cat.png", "size": 204800, "url": "https://cdn.discordapp.com/attachments/1/2/cat.png" }],
+    "embeds": [] },
+  { "id": "5003", "channel_id": "3001", "type": 19, "content": "a reply",
+    "author": { "id": "102", "username": "bob", "global_name": null },
+    "message_reference": { "message_id": "5001", "channel_id": "3001" },
+    "referenced_message": { "id": "5001", "channel_id": "3001", "type": 0, "content": "hello **world**",
+      "author": { "id": "101", "username": "alice", "global_name": "Alice" }, "timestamp": "2026-12-10T12:00:00+00:00" },
+    "timestamp": "2026-12-10T12:03:00+00:00", "attachments": [], "embeds": [] },
+  { "id": "5005", "channel_id": "3001", "type": 0, "content": "here is code:\n```rust\nfn main() {}\n```",
+    "author": { "id": "100", "username": "tester", "global_name": "Tester" },
+    "timestamp": "2026-12-10T12:05:00+00:00", "attachments": [], "embeds": [] }
+]

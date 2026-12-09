@@ -1,0 +1,795 @@
+//! Application state and input handling.
+
+use crate::input::LineEditor;
+use crate::ui;
+use anyhow::Result;
+use chinwag_core::model::channel_type;
+use chinwag_core::store::{Store, Update};
+use chinwag_core::{Client, Event, Id};
+use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use futures_util::StreamExt;
+use ratatui::DefaultTerminal;
+use ratatui::widgets::ListState;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+const TYPING_EVERY: Duration = Duration::from_secs(8);
+const ACK_DELAY: Duration = Duration::from_millis(800);
+const STATUS_FOR: Duration = Duration::from_secs(6);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Guilds,
+    Channels,
+    Messages,
+    Input,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compose {
+    New,
+    Reply(Id),
+    Edit(Id),
+}
+
+#[derive(Debug, Clone)]
+pub enum Conn {
+    Connecting,
+    Online,
+    Offline(String),
+    Failed(String),
+}
+
+/// Results of background tasks.
+pub enum AppMsg {
+    Error(String),
+    History(Id, Result<usize, String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Category,
+    Text,
+    Voice,
+    /// Forum/media/directory channels, which have no message list.
+    Forum,
+    Dm,
+}
+
+pub struct Entry {
+    pub id: Id,
+    pub label: String,
+    pub kind: EntryKind,
+    pub unread: bool,
+    pub mentions: u32,
+    pub muted: bool,
+}
+
+pub struct App {
+    pub client: Client,
+    pub persist_token: bool,
+    pub focus: Focus,
+    /// 0 = Direct Messages, n = guilds[n - 1].
+    pub guild_idx: usize,
+    pub guild_list: ListState,
+    pub channel_idx: usize,
+    pub channel_list: ListState,
+    pub open: Option<Id>,
+    pub msg_sel: Option<Id>,
+    /// Lines scrolled up from the bottom of the message view.
+    pub scroll: usize,
+    pub msg_height: usize,
+    pub last_view: (Option<Id>, Option<Id>, usize),
+    pub want_history: bool,
+    pub input: LineEditor,
+    pub compose: Compose,
+    pub confirm_delete: Option<(Id, Id)>,
+    pub status: Option<(String, bool, Instant)>,
+    pub conn: Conn,
+    pub show_help: bool,
+    pub term_focused: bool,
+    loading: HashSet<Id>,
+    subscribed: HashSet<Id>,
+    last_typing: Option<(Id, Instant)>,
+    ack_due: Option<(Id, Instant)>,
+    quit: bool,
+    tx: mpsc::UnboundedSender<AppMsg>,
+}
+
+impl App {
+    pub fn new(client: Client, persist_token: bool, tx: mpsc::UnboundedSender<AppMsg>) -> Self {
+        Self {
+            client,
+            persist_token,
+            focus: Focus::Guilds,
+            guild_idx: 0,
+            guild_list: ListState::default(),
+            channel_idx: 0,
+            channel_list: ListState::default(),
+            open: None,
+            msg_sel: None,
+            scroll: 0,
+            msg_height: 20,
+            last_view: (None, None, 0),
+            want_history: false,
+            input: LineEditor::default(),
+            compose: Compose::New,
+            confirm_delete: None,
+            status: None,
+            conn: Conn::Connecting,
+            show_help: false,
+            term_focused: true,
+            loading: HashSet::new(),
+            subscribed: HashSet::new(),
+            last_typing: None,
+            ack_due: None,
+            quit: false,
+            tx,
+        }
+    }
+
+    pub fn info(&mut self, msg: impl Into<String>) {
+        self.status = Some((msg.into(), false, Instant::now()));
+    }
+
+    pub fn error(&mut self, msg: impl Into<String>) {
+        self.status = Some((msg.into(), true, Instant::now()));
+    }
+
+    pub fn status_text(&self) -> Option<(&str, bool)> {
+        if let Some((m, e, t)) = &self.status
+            && t.elapsed() < STATUS_FOR
+        {
+            return Some((m, *e));
+        }
+        None
+    }
+
+    pub async fn run(
+        mut self,
+        terminal: &mut DefaultTerminal,
+        term_events: &mut EventStream,
+        mut client_events: mpsc::UnboundedReceiver<Event>,
+        mut app_rx: mpsc::UnboundedReceiver<AppMsg>,
+    ) -> Result<()> {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut dirty = true;
+        while !self.quit {
+            if dirty {
+                terminal.draw(|f| ui::draw(f, &mut self))?;
+                dirty = false;
+                if std::mem::take(&mut self.want_history)
+                    && let Some(ch) = self.open
+                {
+                    self.request_history(ch);
+                }
+            }
+            tokio::select! {
+                ev = term_events.next() => match ev {
+                    Some(Ok(e)) => { self.on_terminal(e); dirty = true; }
+                    Some(Err(e)) => return Err(e.into()),
+                    None => break,
+                },
+                Some(ev) = client_events.recv() => {
+                    self.on_client(ev);
+                    while let Ok(ev) = client_events.try_recv() {
+                        self.on_client(ev);
+                    }
+                    dirty = true;
+                }
+                Some(m) = app_rx.recv() => { self.on_app_msg(m); dirty = true; }
+                _ = tick.tick() => { dirty |= self.on_tick(); }
+            }
+        }
+        self.client.shutdown();
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ events
+
+    fn on_client(&mut self, ev: Event) {
+        match ev {
+            Event::Connecting => {
+                if !matches!(self.conn, Conn::Online) {
+                    self.conn = Conn::Connecting;
+                }
+            }
+            Event::Ready => {
+                self.conn = Conn::Online;
+                self.loading.clear();
+                self.subscribed.clear();
+                if let Some(ch) = self.open {
+                    self.request_history(ch);
+                    let guild = self.client.store().channels.get(&ch).and_then(|c| c.guild_id);
+                    if let Some(g) = guild {
+                        self.subscribe(g);
+                    }
+                }
+            }
+            Event::Resumed => self.conn = Conn::Online,
+            Event::Disconnected { reason, retry_in } => {
+                self.conn = Conn::Offline(format!("{reason}; retrying in {}s", retry_in.as_secs().max(1)));
+            }
+            Event::Fatal(msg) => {
+                self.conn = Conn::Failed(msg.clone());
+                self.error(msg.clone());
+                if msg.contains("authentication failed") && self.persist_token {
+                    tokio::spawn(async {
+                        if let Err(e) = crate::auth::delete_token().await {
+                            tracing::warn!("could not remove rejected token: {e:#}");
+                        }
+                    });
+                }
+            }
+            Event::TokenRefreshed(tok) => {
+                if self.persist_token {
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::auth::save_token(tok).await {
+                            let _ = tx.send(AppMsg::Error(format!("Could not save the refreshed token: {e:#}")));
+                        }
+                    });
+                }
+            }
+            Event::Update(u) => {
+                let open = self.open;
+                let touches_open = matches!(u, Update::Messages(c) | Update::ReadState(c) if Some(c) == open);
+                if touches_open {
+                    self.schedule_ack();
+                }
+            }
+        }
+    }
+
+    fn on_app_msg(&mut self, m: AppMsg) {
+        match m {
+            AppMsg::Error(e) => self.error(e),
+            AppMsg::History(ch, res) => {
+                self.loading.remove(&ch);
+                match res {
+                    Ok(_) => {
+                        if Some(ch) == self.open {
+                            self.schedule_ack();
+                        }
+                    }
+                    Err(e) => self.error(format!("Could not load messages: {e}")),
+                }
+            }
+        }
+    }
+
+    fn on_tick(&mut self) -> bool {
+        let mut redraw = self.client.store_mut().prune_typing();
+        if let Some((ch, at)) = self.ack_due
+            && Instant::now() >= at
+        {
+            self.ack_due = None;
+            if self.term_focused && Some(ch) == self.open {
+                let c = self.client.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = c.ack(ch).await {
+                        tracing::warn!("ack failed: {e}");
+                    }
+                });
+                redraw = true;
+            }
+        }
+        if let Some((_, _, t)) = &self.status {
+            let e = t.elapsed();
+            if e >= STATUS_FOR && e < STATUS_FOR + Duration::from_millis(300) {
+                redraw = true;
+            }
+        }
+        redraw
+    }
+
+    fn on_terminal(&mut self, ev: TermEvent) {
+        match ev {
+            TermEvent::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
+            TermEvent::Paste(s) => {
+                if self.focus != Focus::Input {
+                    self.focus = Focus::Input;
+                }
+                self.input.insert_str(&s);
+            }
+            TermEvent::FocusGained => {
+                self.term_focused = true;
+                self.schedule_ack();
+            }
+            TermEvent::FocusLost => self.term_focused = false,
+            _ => {}
+        }
+    }
+
+    // -------------------------------------------------------------- keys
+
+    fn on_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && k.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        if self.show_help {
+            self.show_help = false;
+            return;
+        }
+        if let Some((ch, id)) = self.confirm_delete.take() {
+            if k.code == KeyCode::Char('y') {
+                let c = self.client.clone();
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = c.delete_message(ch, id).await {
+                        let _ = tx.send(AppMsg::Error(format!("Delete failed: {e}")));
+                    }
+                });
+                self.msg_sel = None;
+            } else {
+                self.info("Delete cancelled");
+            }
+            return;
+        }
+        // Scrolling works from any pane.
+        match k.code {
+            KeyCode::PageUp => return self.scroll_by(self.msg_height as isize / 2),
+            KeyCode::PageDown => return self.scroll_by(-(self.msg_height as isize / 2)),
+            _ => {}
+        }
+        if self.focus == Focus::Input {
+            return self.on_input_key(k);
+        }
+        match k.code {
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Tab => self.cycle_focus(true),
+            KeyCode::BackTab => self.cycle_focus(false),
+            KeyCode::Char('i') | KeyCode::Char('a') => self.focus = Focus::Input,
+            KeyCode::Char('u') if ctrl => self.scroll_by(self.msg_height as isize / 2),
+            KeyCode::Char('d') if ctrl => self.scroll_by(-(self.msg_height as isize / 2)),
+            _ => match self.focus {
+                Focus::Guilds => self.on_guilds_key(k),
+                Focus::Channels => self.on_channels_key(k),
+                Focus::Messages => self.on_messages_key(k),
+                Focus::Input => {}
+            },
+        }
+    }
+
+    fn cycle_focus(&mut self, forward: bool) {
+        let order = [Focus::Guilds, Focus::Channels, Focus::Messages, Focus::Input];
+        let i = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+        let n = order.len();
+        self.focus = order[if forward { (i + 1) % n } else { (i + n - 1) % n }];
+    }
+
+    fn on_guilds_key(&mut self, k: KeyEvent) {
+        let count = self.client.store().guilds.len() + 1;
+        match k.code {
+            KeyCode::Char('j') | KeyCode::Down => self.select_guild((self.guild_idx + 1).min(count - 1)),
+            KeyCode::Char('k') | KeyCode::Up => self.select_guild(self.guild_idx.saturating_sub(1)),
+            KeyCode::Char('g') | KeyCode::Home => self.select_guild(0),
+            KeyCode::Char('G') | KeyCode::End => self.select_guild(count - 1),
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+                if let Some(g) = self.current_guild_id() {
+                    self.subscribe(g);
+                }
+                self.focus = Focus::Channels;
+            }
+            _ => {}
+        }
+    }
+
+    fn select_guild(&mut self, idx: usize) {
+        if idx != self.guild_idx {
+            self.guild_idx = idx;
+            self.channel_idx = 0;
+            self.channel_list = ListState::default();
+            let first = self.entries().iter().position(|e| e.kind != EntryKind::Category).unwrap_or(0);
+            self.channel_idx = first;
+        }
+    }
+
+    fn on_channels_key(&mut self, k: KeyEvent) {
+        let entries = self.entries();
+        let selectable: Vec<usize> =
+            entries.iter().enumerate().filter(|(_, e)| e.kind != EntryKind::Category).map(|(i, _)| i).collect();
+        let pos = selectable.iter().position(|&i| i == self.channel_idx);
+        match k.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                let next = pos.map_or(0, |p| (p + 1).min(selectable.len().saturating_sub(1)));
+                if let Some(&i) = selectable.get(next) {
+                    self.channel_idx = i;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let prev = pos.map_or(0, |p| p.saturating_sub(1));
+                if let Some(&i) = selectable.get(prev) {
+                    self.channel_idx = i;
+                }
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                if let Some(&i) = selectable.first() {
+                    self.channel_idx = i;
+                }
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                if let Some(&i) = selectable.last() {
+                    self.channel_idx = i;
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => self.focus = Focus::Guilds,
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+                if let Some(e) = entries.get(self.channel_idx).filter(|e| e.kind != EntryKind::Category) {
+                    match e.kind {
+                        EntryKind::Forum => {
+                            self.info("Forum and media channels aren't supported yet");
+                            return;
+                        }
+                        EntryKind::Voice => self.info("Voice isn't supported yet; showing the channel's text chat"),
+                        _ => {}
+                    }
+                    self.open_channel(e.id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_messages_key(&mut self, k: KeyEvent) {
+        let Some(ch) = self.open else {
+            if matches!(k.code, KeyCode::Char('h') | KeyCode::Left) {
+                self.focus = Focus::Channels;
+            }
+            return;
+        };
+        let (ids, me): (Vec<(Id, Id)>, Option<Id>) = {
+            let st = self.client.store();
+            let ids = st
+                .messages
+                .get(&ch)
+                .map(|cm| cm.messages.iter().map(|m| (m.id, m.author.id)).collect())
+                .unwrap_or_default();
+            (ids, st.my_id())
+        };
+        let pos = self.msg_sel.and_then(|s| ids.iter().position(|(id, _)| *id == s));
+        match k.code {
+            KeyCode::Char('k') | KeyCode::Up => {
+                let next = match pos {
+                    None => ids.len().checked_sub(1),
+                    Some(p) => Some(p.saturating_sub(1)),
+                };
+                if next == Some(0) {
+                    self.want_history = true;
+                }
+                self.msg_sel = next.and_then(|i| ids.get(i)).map(|x| x.0);
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.msg_sel = match pos {
+                    Some(p) if p + 1 < ids.len() => Some(ids[p + 1].0),
+                    _ => None,
+                };
+                if self.msg_sel.is_none() {
+                    self.scroll = 0;
+                }
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.msg_sel = ids.first().map(|x| x.0);
+                self.want_history = true;
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.msg_sel = None;
+                self.scroll = 0;
+            }
+            KeyCode::Esc => {
+                self.msg_sel = None;
+                self.scroll = 0;
+            }
+            KeyCode::Char('h') | KeyCode::Left => self.focus = Focus::Channels,
+            KeyCode::Enter => self.focus = Focus::Input,
+            KeyCode::Char('r') => {
+                if let Some(sel) = self.msg_sel {
+                    self.compose = Compose::Reply(sel);
+                    self.focus = Focus::Input;
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some(p) = pos {
+                    if Some(ids[p].1) == me {
+                        self.start_edit(ch, ids[p].0);
+                    } else {
+                        self.info("You can only edit your own messages");
+                    }
+                }
+            }
+            KeyCode::Char('d') => {
+                if let Some(p) = pos {
+                    // Discord enforces permissions; deleting others' messages needs Manage Messages.
+                    self.confirm_delete = Some((ch, ids[p].0));
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some(sel) = self.msg_sel {
+                    self.open_link(ch, sel);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_input_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        match k.code {
+            KeyCode::Esc => {
+                match self.compose {
+                    Compose::Edit(_) => {
+                        self.input.clear();
+                        self.compose = Compose::New;
+                    }
+                    Compose::Reply(_) => self.compose = Compose::New,
+                    Compose::New => {}
+                }
+                self.focus = Focus::Messages;
+            }
+            KeyCode::Enter if alt || k.modifiers.contains(KeyModifiers::SHIFT) => self.input.insert_char('\n'),
+            KeyCode::Char('j') if ctrl => self.input.insert_char('\n'),
+            KeyCode::Enter => self.submit(),
+            KeyCode::Tab => self.cycle_focus(true),
+            KeyCode::BackTab => self.cycle_focus(false),
+            KeyCode::Backspace if alt => self.input.delete_word(),
+            KeyCode::Backspace => self.input.backspace(),
+            KeyCode::Delete => self.input.delete(),
+            KeyCode::Left => self.input.left(),
+            KeyCode::Right => self.input.right(),
+            KeyCode::Home => self.input.home(),
+            KeyCode::End => self.input.end(),
+            KeyCode::Char('a') if ctrl => self.input.home(),
+            KeyCode::Char('e') if ctrl => self.input.end(),
+            KeyCode::Char('w') if ctrl => self.input.delete_word(),
+            KeyCode::Char('u') if ctrl => self.input.clear(),
+            KeyCode::Up if self.input.is_empty() => self.edit_last_own(),
+            KeyCode::Char(c) if !ctrl => {
+                self.input.insert_char(c);
+                self.maybe_send_typing();
+            }
+            _ => {}
+        }
+    }
+
+    // ----------------------------------------------------------- actions
+
+    fn current_guild_id(&self) -> Option<Id> {
+        if self.guild_idx == 0 {
+            return None;
+        }
+        self.client.store().guilds.get(self.guild_idx - 1).map(|g| g.id)
+    }
+
+    fn subscribe(&mut self, guild: Id) {
+        if self.subscribed.insert(guild) {
+            self.client.subscribe_guild(guild);
+        }
+    }
+
+    fn open_channel(&mut self, id: Id) {
+        if self.open != Some(id) {
+            self.open = Some(id);
+            self.msg_sel = None;
+            self.scroll = 0;
+            self.compose = Compose::New;
+            self.confirm_delete = None;
+            let (loaded, guild) = {
+                let st = self.client.store();
+                (st.messages.contains_key(&id), st.channels.get(&id).and_then(|c| c.guild_id))
+            };
+            if let Some(g) = guild {
+                self.subscribe(g);
+            }
+            if !loaded {
+                self.request_history(id);
+            }
+            self.schedule_ack();
+        }
+        self.focus = Focus::Input;
+    }
+
+    pub fn request_history(&mut self, ch: Id) {
+        {
+            let st = self.client.store();
+            if st.messages.get(&ch).is_some_and(|cm| cm.reached_start) {
+                return;
+            }
+        }
+        if !self.loading.insert(ch) {
+            return;
+        }
+        let c = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res = c.load_history(ch).await.map_err(|e| e.to_string());
+            let _ = tx.send(AppMsg::History(ch, res));
+        });
+    }
+
+    pub fn is_loading(&self, ch: Id) -> bool {
+        self.loading.contains(&ch)
+    }
+
+    fn schedule_ack(&mut self) {
+        if let Some(ch) = self.open {
+            self.ack_due = Some((ch, Instant::now() + ACK_DELAY));
+        }
+    }
+
+    fn maybe_send_typing(&mut self) {
+        let Some(ch) = self.open else { return };
+        if matches!(self.compose, Compose::Edit(_)) || self.input.text().starts_with('/') {
+            return;
+        }
+        if self.last_typing.is_some_and(|(c, t)| c == ch && t.elapsed() < TYPING_EVERY) {
+            return;
+        }
+        self.last_typing = Some((ch, Instant::now()));
+        let c = self.client.clone();
+        tokio::spawn(async move {
+            if let Err(e) = c.typing(ch).await {
+                tracing::debug!("typing failed: {e}");
+            }
+        });
+    }
+
+    fn submit(&mut self) {
+        let text = self.input.text().trim_end().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        let Some(ch) = self.open else {
+            self.error("Open a channel first (select one and press Enter)");
+            return;
+        };
+        let c = self.client.clone();
+        let tx = self.tx.clone();
+        match self.compose {
+            Compose::Edit(id) => {
+                tokio::spawn(async move {
+                    if let Err(e) = c.edit_message(ch, id, text).await {
+                        let _ = tx.send(AppMsg::Error(format!("Edit failed: {e}")));
+                    }
+                });
+            }
+            Compose::Reply(_) | Compose::New => {
+                let reply = match self.compose {
+                    Compose::Reply(id) => Some(id),
+                    _ => None,
+                };
+                tokio::spawn(async move {
+                    if let Err(e) = c.send_message(ch, text, reply).await {
+                        let _ = tx.send(AppMsg::Error(format!("Send failed: {e}")));
+                    }
+                });
+            }
+        }
+        self.input.clear();
+        self.compose = Compose::New;
+        self.msg_sel = None;
+        self.scroll = 0;
+        self.last_typing = None;
+    }
+
+    fn start_edit(&mut self, ch: Id, id: Id) {
+        let content = self
+            .client
+            .store()
+            .messages
+            .get(&ch)
+            .and_then(|cm| cm.messages.iter().find(|m| m.id == id))
+            .map(|m| m.content.clone());
+        if let Some(c) = content {
+            self.input.set(&c);
+            self.compose = Compose::Edit(id);
+            self.msg_sel = Some(id);
+            self.focus = Focus::Input;
+        }
+    }
+
+    fn edit_last_own(&mut self) {
+        let Some(ch) = self.open else { return };
+        let last = {
+            let st = self.client.store();
+            let me = st.my_id();
+            st.messages
+                .get(&ch)
+                .and_then(|cm| cm.messages.iter().rev().find(|m| Some(m.author.id) == me && matches!(m.kind, 0 | 19)))
+                .map(|m| m.id)
+        };
+        if let Some(id) = last {
+            self.start_edit(ch, id);
+        }
+    }
+
+    fn open_link(&mut self, ch: Id, id: Id) {
+        let url = {
+            let st = self.client.store();
+            st.messages.get(&ch).and_then(|cm| cm.messages.iter().find(|m| m.id == id)).and_then(|m| {
+                m.attachments.first().map(|a| a.url.clone()).or_else(|| {
+                    m.content
+                        .split_whitespace()
+                        .find(|w| w.starts_with("https://") || w.starts_with("http://"))
+                        .map(|w| w.trim_matches(|c| c == '<' || c == '>').to_string())
+                })
+            })
+        };
+        match url {
+            Some(u) => {
+                let spawned = std::process::Command::new("xdg-open")
+                    .arg(&u)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                match spawned {
+                    Ok(_) => self.info(format!("Opened {u}")),
+                    Err(e) => self.error(format!("Could not run xdg-open: {e}")),
+                }
+            }
+            None => self.info("No link or attachment in this message"),
+        }
+    }
+
+    fn scroll_by(&mut self, delta: isize) {
+        self.msg_sel = None;
+        self.scroll = if delta >= 0 {
+            self.scroll.saturating_add(delta as usize)
+        } else {
+            self.scroll.saturating_sub(delta.unsigned_abs())
+        };
+    }
+
+    // ----------------------------------------------------------- lists
+
+    /// Entries for the channel pane (DM list or the selected guild's channels).
+    pub fn entries(&self) -> Vec<Entry> {
+        let st = self.client.store();
+        entries_for(&st, self.guild_idx)
+    }
+}
+
+pub fn entries_for(st: &Store, guild_idx: usize) -> Vec<Entry> {
+    if guild_idx == 0 {
+        return st
+            .private_channels
+            .iter()
+            .filter_map(|id| st.channels.get(id))
+            .map(|c| Entry {
+                id: c.id,
+                label: st.channel_name(c),
+                kind: EntryKind::Dm,
+                unread: st.mention_count(c.id) > 0 || st.is_unread(c.id),
+                mentions: st.mention_count(c.id),
+                muted: st.is_channel_muted(c.id),
+            })
+            .collect();
+    }
+    let Some(g) = st.guilds.get(guild_idx - 1) else { return Vec::new() };
+    st.visible_channels(g)
+        .into_iter()
+        .map(|c| {
+            let kind = match c.kind {
+                channel_type::GUILD_CATEGORY => EntryKind::Category,
+                channel_type::GUILD_FORUM | channel_type::GUILD_MEDIA | channel_type::GUILD_DIRECTORY => {
+                    EntryKind::Forum
+                }
+                _ if c.is_voice() => EntryKind::Voice,
+                _ => EntryKind::Text,
+            };
+            Entry {
+                id: c.id,
+                label: st.channel_name(c),
+                kind,
+                unread: kind == EntryKind::Text && st.is_unread(c.id),
+                mentions: st.mention_count(c.id),
+                muted: st.is_channel_muted(c.id),
+            }
+        })
+        .collect()
+}

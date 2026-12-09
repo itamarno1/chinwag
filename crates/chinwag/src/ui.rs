@@ -1,0 +1,554 @@
+//! Drawing. Reads the store under a short-lived lock and renders the panes.
+
+use crate::app::{App, Compose, Conn, EntryKind, Focus, entries_for};
+use crate::render::{self, Ctx, dim};
+use chinwag_core::Store;
+use chinwag_core::model::Message;
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+const SELECTED_BG: Color = Color::Rgb(45, 45, 68);
+const MENTION_BG: Color = Color::Rgb(58, 48, 22);
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let client = app.client.clone();
+    let st = client.store();
+    let area = f.area();
+    let [main, status] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
+    let (gw, cw) = if area.width < 100 { (18, 22) } else { (26, 30) };
+    let [guilds, channels, chat] =
+        Layout::horizontal([Constraint::Length(gw), Constraint::Length(cw), Constraint::Min(20)]).areas(main);
+
+    draw_guilds(f, app, &st, guilds);
+    draw_channels(f, app, &st, channels);
+    draw_chat(f, app, &st, chat);
+    draw_status(f, app, &st, status);
+    if app.show_help {
+        draw_help(f, area);
+    }
+}
+
+fn pane(title: Line<'static>, focused: bool) -> Block<'static> {
+    let color = if focused { Color::Cyan } else { Color::DarkGray };
+    Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(color)).title(title)
+}
+
+/// Truncates to `max` columns, adding an ellipsis if cut.
+fn truncate(s: &str, max: usize) -> String {
+    if s.width() <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = c.width().unwrap_or(0);
+        if w + cw + 1 > max {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn entry_line(
+    icon: &str,
+    label: &str,
+    unread: bool,
+    mentions: u32,
+    muted: bool,
+    width: usize,
+    open: bool,
+) -> Line<'static> {
+    let badge = if mentions > 0 { format!(" {mentions} ") } else { String::new() };
+    let avail = width.saturating_sub(icon.width() + badge.width() + 1);
+    let mut style = if muted {
+        Style::new().fg(Color::DarkGray)
+    } else if unread {
+        Style::new().fg(Color::White).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(Color::Gray)
+    };
+    if open {
+        style = style.fg(Color::Cyan);
+    }
+    let name = truncate(label, avail);
+    let pad = avail.saturating_sub(name.width());
+    let mut spans = vec![Span::styled(icon.to_string(), dim()), Span::styled(name, style)];
+    if mentions > 0 {
+        spans.push(Span::raw(" ".repeat(pad + 1)));
+        spans.push(Span::styled(badge, Style::new().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD)));
+    }
+    Line::from(spans)
+}
+
+fn draw_guilds(f: &mut Frame, app: &mut App, st: &Store, area: Rect) {
+    let count = st.guilds.len() + 1;
+    app.guild_idx = app.guild_idx.min(count - 1);
+    let width = area.width.saturating_sub(3) as usize;
+    let dm_mentions = st.dm_mentions();
+    let mut items = vec![ListItem::new(entry_line(
+        if dm_mentions > 0 { "● " } else { "  " },
+        "Direct Messages",
+        dm_mentions > 0,
+        dm_mentions,
+        false,
+        width,
+        false,
+    ))];
+    for g in &st.guilds {
+        let (unread, mentions) = st.guild_unread(g);
+        let muted = st.is_guild_muted(g.id);
+        let icon = if unread && !muted { "● " } else { "  " };
+        let label = if g.unavailable { format!("{} (unavailable)", g.name) } else { g.name.clone() };
+        items.push(ListItem::new(entry_line(icon, &label, unread, mentions, muted, width, false)));
+    }
+    app.guild_list.select(Some(app.guild_idx));
+    let list = List::new(items)
+        .block(pane(Line::from(" Servers "), app.focus == Focus::Guilds))
+        .highlight_style(Style::new().bg(SELECTED_BG));
+    f.render_stateful_widget(list, area, &mut app.guild_list);
+}
+
+fn draw_channels(f: &mut Frame, app: &mut App, st: &Store, area: Rect) {
+    let entries = entries_for(st, app.guild_idx);
+    let title = if app.guild_idx == 0 {
+        "Direct Messages".to_string()
+    } else {
+        st.guilds.get(app.guild_idx - 1).map_or(String::new(), |g| g.name.clone())
+    };
+    let width = area.width.saturating_sub(3) as usize;
+    let block =
+        pane(Line::from(format!(" {} ", truncate(&title, width.saturating_sub(2)))), app.focus == Focus::Channels);
+
+    if entries.is_empty() {
+        let msg = match app.conn {
+            Conn::Online => "Nothing here",
+            _ => "Loading…",
+        };
+        f.render_widget(Paragraph::new(Span::styled(msg, dim())).block(block), area);
+        return;
+    }
+    // Keep the selection on a selectable row.
+    app.channel_idx = app.channel_idx.min(entries.len() - 1);
+    if entries[app.channel_idx].kind == EntryKind::Category
+        && let Some(i) = (app.channel_idx..entries.len()).find(|&i| entries[i].kind != EntryKind::Category)
+    {
+        app.channel_idx = i;
+    }
+    let items: Vec<ListItem> = entries
+        .iter()
+        .map(|e| {
+            let open = app.open == Some(e.id);
+            let line = match e.kind {
+                EntryKind::Category => Line::from(Span::styled(
+                    truncate(&e.label.to_uppercase(), width),
+                    Style::new().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
+                )),
+                EntryKind::Text => entry_line("# ", &e.label, e.unread, e.mentions, e.muted, width, open),
+                EntryKind::Forum => entry_line("≡ ", &e.label, false, e.mentions, true, width, open),
+                EntryKind::Voice => entry_line("🔊 ", &e.label, false, e.mentions, e.muted, width, open),
+                EntryKind::Dm => entry_line("@ ", &e.label, e.unread, e.mentions, e.muted, width, open),
+            };
+            ListItem::new(line)
+        })
+        .collect();
+    app.channel_list.select(Some(app.channel_idx));
+    let list = List::new(items).block(block).highlight_style(Style::new().bg(SELECTED_BG));
+    f.render_stateful_widget(list, area, &mut app.channel_list);
+}
+
+fn day_separator(m: &Message, width: usize) -> Line<'static> {
+    let label = format!(" {} ", render::local_time(m).format("%A, %B %-d %Y"));
+    let side = width.saturating_sub(label.width()) / 2;
+    Line::from(Span::styled(format!("{}{label}{}", "─".repeat(side), "─".repeat(side)), dim()))
+}
+
+fn draw_chat(f: &mut Frame, app: &mut App, st: &Store, area: Rect) {
+    let open = app.open.and_then(|id| st.channels.get(&id));
+    let prefix = match open {
+        Some(c) if c.is_private() => "@",
+        Some(_) => "#",
+        None => "",
+    };
+    let name = open.map(|c| st.channel_name(c)).unwrap_or_default();
+
+    // Input box size
+    let input_inner_w = area.width.saturating_sub(2) as usize;
+    let (rows, cursor) = app.input.layout(input_inner_w);
+    let max_rows = 6;
+    let shown_rows = rows.len().clamp(1, max_rows);
+    let [msgs_area, typing_area, input_area] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(1), Constraint::Length(shown_rows as u16 + 2)])
+            .areas(area);
+
+    // ---- messages
+    let mut title = vec![Span::styled(
+        if open.is_some() { format!(" {prefix}{name} ") } else { " chinwag ".into() },
+        Style::new().add_modifier(Modifier::BOLD),
+    )];
+    if let Some(topic) = open.and_then(|c| c.topic.as_ref()).filter(|t| !t.is_empty()) {
+        let room = (msgs_area.width as usize).saturating_sub(name.width() + 8);
+        if room > 10 {
+            title.push(Span::styled(truncate(&topic.replace('\n', " "), room), dim()));
+            title.push(Span::raw(" "));
+        }
+    }
+    let mut block = pane(Line::from(title), app.focus == Focus::Messages);
+    if app.scroll > 0 {
+        block = block.title_bottom(
+            Line::from(Span::styled(" ↓ newer messages below (G) ", Style::new().fg(Color::Yellow))).right_aligned(),
+        );
+    }
+    let inner = block.inner(msgs_area);
+    f.render_widget(block, msgs_area);
+    app.msg_height = inner.height as usize;
+
+    match app.open {
+        None => {
+            let me = st.me.as_ref().map(|u| u.username.clone()).unwrap_or_default();
+            let text = vec![
+                Line::from(Span::styled("Welcome to chinwag", Style::new().add_modifier(Modifier::BOLD))),
+                Line::from(""),
+                Line::from(if me.is_empty() {
+                    "Connecting to Discord…".to_string()
+                } else {
+                    format!("Logged in as {me}.")
+                }),
+                Line::from(""),
+                Line::from("Pick a server with j/k and Enter, then a channel with Enter."),
+                Line::from("Press ? for all keys."),
+            ];
+            f.render_widget(Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }), inner);
+        }
+        Some(ch) => draw_messages(f, app, st, ch, &name, prefix, inner),
+    }
+
+    // ---- typing
+    if let Some(ch) = app.open {
+        let names: Vec<&str> =
+            st.typing.get(&ch).map(|v| v.iter().map(|t| t.name.as_str()).collect()).unwrap_or_default();
+        let text = match names.len() {
+            0 => String::new(),
+            1 => format!("{} is typing…", names[0]),
+            2 => format!("{} and {} are typing…", names[0], names[1]),
+            3 => format!("{}, {} and {} are typing…", names[0], names[1], names[2]),
+            _ => "Several people are typing…".into(),
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(format!(" {text}"), dim().add_modifier(Modifier::ITALIC))),
+            typing_area,
+        );
+    }
+
+    // ---- input
+    let focused = app.focus == Focus::Input;
+    let input_title = match (app.compose, open) {
+        (_, None) => " Message ".to_string(),
+        (Compose::New, Some(_)) => format!(" Message {prefix}{} ", truncate(&name, 40)),
+        (Compose::Reply(id), Some(c)) => {
+            let who = st
+                .messages
+                .get(&c.id)
+                .and_then(|cm| cm.messages.iter().find(|m| m.id == id))
+                .map(|m| st.author_name(m))
+                .unwrap_or_else(|| "message".into());
+            format!(" Replying to {who} · Esc to cancel ")
+        }
+        (Compose::Edit(_), Some(_)) => " Editing message · Enter to save · Esc to cancel ".into(),
+    };
+    let block = pane(Line::from(input_title), focused);
+    let inner = block.inner(input_area);
+    f.render_widget(block, input_area);
+    if app.input.is_empty() {
+        let hint =
+            if focused { "Type a message · Enter to send · Alt+Enter for a new line" } else { "Press i to type" };
+        f.render_widget(Paragraph::new(Span::styled(hint, dim())), inner);
+    } else {
+        let first = cursor.0.saturating_sub(max_rows - 1);
+        let lines: Vec<Line> = rows.iter().skip(first).take(max_rows).map(|r| Line::raw(r.clone())).collect();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+    if focused && !app.show_help {
+        let first = cursor.0.saturating_sub(max_rows - 1);
+        f.set_cursor_position((inner.x + cursor.1 as u16, inner.y + (cursor.0 - first) as u16));
+    }
+}
+
+fn draw_messages(
+    f: &mut Frame,
+    app: &mut App,
+    st: &Store,
+    ch: chinwag_core::Id,
+    name: &str,
+    prefix: &str,
+    inner: Rect,
+) {
+    let Some(cm) = st.messages.get(&ch) else {
+        let msg = if app.is_loading(ch) { "Loading messages…" } else { "No messages loaded" };
+        f.render_widget(Paragraph::new(Span::styled(msg, dim())).alignment(Alignment::Center), inner);
+        return;
+    };
+    let guild = st.channels.get(&ch).and_then(|c| c.guild_id).and_then(|g| st.guild(g));
+    let ctx = Ctx { store: st, guild, me: st.my_id() };
+    let width = inner.width as usize;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut ranges: Vec<(chinwag_core::Id, usize, usize)> = Vec::new();
+    if cm.reached_start {
+        lines.push(Line::from(Span::styled(format!("This is the beginning of {prefix}{name}."), dim())));
+    } else if app.is_loading(ch) {
+        lines.push(Line::from(Span::styled("Loading older messages…", dim())));
+    }
+    let mut prev: Option<&Message> = None;
+    for m in &cm.messages {
+        let new_day = prev.is_none_or(|p| render::local_time(p).date_naive() != render::local_time(m).date_naive());
+        if new_day {
+            lines.push(day_separator(m, width));
+        }
+        let header = new_day || render::starts_group(prev, m);
+        if header && prev.is_some() && !new_day {
+            lines.push(Line::raw(""));
+        }
+        let start = lines.len();
+        let mut ml = render::message_lines(&ctx, m, width, header);
+        let bg = if app.msg_sel == Some(m.id) {
+            Some(SELECTED_BG)
+        } else if render::mentions_me(&ctx, m) {
+            Some(MENTION_BG)
+        } else {
+            None
+        };
+        if let Some(bg) = bg {
+            for l in &mut ml {
+                let used: usize = l.spans.iter().map(|s| s.content.width()).sum();
+                if used < width {
+                    l.spans.push(Span::raw(" ".repeat(width - used)));
+                }
+                l.style = l.style.bg(bg);
+            }
+        }
+        lines.extend(ml);
+        ranges.push((m.id, start, lines.len()));
+        prev = Some(m);
+    }
+    if cm.messages.is_empty() && cm.reached_start {
+        lines.push(Line::from(Span::styled("No messages yet. Say hi!", dim())));
+    }
+
+    // Scrolling (measured in lines up from the bottom).
+    let total = lines.len();
+    let h = inner.height as usize;
+    let newest = cm.messages.last().map(|m| m.id);
+    if app.last_view.0 == Some(ch) && app.scroll > 0 && newest != app.last_view.1 && total > app.last_view.2 {
+        app.scroll += total - app.last_view.2;
+    }
+    app.last_view = (Some(ch), newest, total);
+    if let Some(sel) = app.msg_sel
+        && let Some(&(_, a, b)) = ranges.iter().find(|r| r.0 == sel)
+    {
+        let end = total - app.scroll.min(total);
+        let start = end.saturating_sub(h);
+        if b > end {
+            app.scroll = total - b;
+        } else if a < start {
+            app.scroll = total.saturating_sub(a + h);
+        }
+    }
+    app.scroll = app.scroll.min(total.saturating_sub(h));
+    let end = total - app.scroll;
+    let start = end.saturating_sub(h);
+    if start == 0 && !cm.reached_start && !app.is_loading(ch) {
+        app.want_history = true;
+    }
+    let visible: Vec<Line> = lines.drain(start..end).collect();
+    let pad = h.saturating_sub(visible.len()) as u16;
+    let rect = Rect { y: inner.y + pad, height: inner.height - pad, ..inner };
+    f.render_widget(Paragraph::new(visible), rect);
+}
+
+fn draw_status(f: &mut Frame, app: &App, st: &Store, area: Rect) {
+    let mut left: Vec<Span> = match &app.conn {
+        Conn::Online => vec![Span::styled(" ● online", Style::new().fg(Color::Green))],
+        Conn::Connecting => vec![Span::styled(" ◌ connecting…", Style::new().fg(Color::Yellow))],
+        Conn::Offline(r) => vec![Span::styled(format!(" ○ offline: {r}"), Style::new().fg(Color::Red))],
+        Conn::Failed(r) => vec![Span::styled(format!(" ✗ {r}"), Style::new().fg(Color::Red))],
+    };
+    if let (Conn::Online, Some(me)) = (&app.conn, &st.me) {
+        left.push(Span::styled(format!(" as {}", me.username), dim()));
+    }
+    if app.confirm_delete.is_some() {
+        left.push(Span::styled(
+            "  Delete this message? y / n",
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ));
+    } else if let Some((msg, is_err)) = app.status_text() {
+        let style = if is_err { Style::new().fg(Color::Red) } else { Style::new().fg(Color::White) };
+        left.push(Span::styled(format!("  {msg}"), style));
+    }
+    let hints = match app.focus {
+        Focus::Guilds | Focus::Channels => "j/k move · Enter open · Tab pane · ? help · q quit ",
+        Focus::Messages => "r reply · e edit · d delete · o open link · Esc back ",
+        Focus::Input => "Enter send · Alt+Enter newline · Esc back · Tab pane ",
+    };
+    let left_w: usize = left.iter().map(|s| s.content.width()).sum();
+    let [l, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(hints.width() as u16)]).areas(area);
+    f.render_widget(Paragraph::new(Line::from(left)), l);
+    if left_w + hints.width() < area.width as usize {
+        f.render_widget(Paragraph::new(Span::styled(hints, dim())).alignment(Alignment::Right), r);
+    }
+}
+
+fn draw_help(f: &mut Frame, area: Rect) {
+    let keys: &[(&str, &str)] = &[
+        ("Tab / Shift+Tab", "next / previous pane"),
+        ("h j k l, arrows", "move; h/l switch panes"),
+        ("Enter", "open server / channel, send message"),
+        ("i", "start typing"),
+        ("Esc", "stop typing, cancel reply/edit, deselect"),
+        ("g / G", "top / bottom of list or messages"),
+        ("PgUp/PgDn, Ctrl+U/D", "scroll messages"),
+        ("", ""),
+        ("In messages:", ""),
+        ("k / j", "select older / newer message"),
+        ("r", "reply to selected message"),
+        ("e", "edit selected (your own)"),
+        ("d", "delete selected (asks first)"),
+        ("o", "open link or attachment in browser"),
+        ("", ""),
+        ("While typing:", ""),
+        ("Alt+Enter, Ctrl+J", "new line"),
+        ("Up (empty box)", "edit your last message"),
+        ("Ctrl+W / Ctrl+U", "delete word / clear"),
+        ("", ""),
+        ("q, Ctrl+C", "quit"),
+    ];
+    let lines: Vec<Line> = keys
+        .iter()
+        .map(|(k, d)| {
+            Line::from(vec![
+                Span::styled(format!("{k:<22}"), Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::raw(*d),
+            ])
+        })
+        .collect();
+    let h = (lines.len() as u16 + 2).min(area.height);
+    let w = 66.min(area.width);
+    let [v] = Layout::vertical([Constraint::Length(h)]).flex(Flex::Center).areas(area);
+    let [rect] = Layout::horizontal([Constraint::Length(w)]).flex(Flex::Center).areas(v);
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .title(" Keys · press any key to close ")
+                .border_style(Style::new().fg(Color::Cyan)),
+        ),
+        rect,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use chinwag_core::model::{Message, Ready};
+    use chinwag_core::{Client, ClientProperties, Http, Id};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::sync::Arc;
+
+    const READY: &str = include_str!("../../chinwag-core/tests/fixtures/ready.json");
+    const MESSAGES: &str = include_str!("../../chinwag-core/tests/fixtures/messages.json");
+
+    fn screen(app: &mut App, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..h {
+            let mut skip = 0;
+            for x in 0..w {
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                let sym = buf[(x, y)].symbol();
+                skip = sym.width().saturating_sub(1);
+                out.push_str(sym);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn app() -> App {
+        let http = Http::new("test".into(), Arc::new(ClientProperties::new(0))).unwrap();
+        let client = Client::offline(http);
+        {
+            let mut st = client.store_mut();
+            let ready: Ready = serde_json::from_str(READY).unwrap();
+            st.load_ready(ready);
+            let msgs: Vec<Message> = serde_json::from_str(MESSAGES).unwrap();
+            st.insert_history(Id(3001), msgs, 50);
+        }
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(client, false, tx);
+        app.conn = Conn::Online;
+        app
+    }
+
+    #[tokio::test]
+    async fn renders_guild_channels_and_messages() {
+        let mut app = app();
+        app.guild_idx = 1;
+        app.open = Some(Id(3001));
+        app.focus = Focus::Input;
+        app.input.set("draft text");
+        let s = screen(&mut app, 120, 32);
+        println!("{s}");
+        assert!(s.contains("Test Guild"));
+        assert!(s.contains("# general"));
+        assert!(s.contains("# rules"));
+        assert!(!s.contains("secret"), "hidden channel must not be listed");
+        assert!(!s.contains("mods-only"));
+        assert!(s.contains("Alice"));
+        assert!(s.contains("hello world @Tester see #rules :) :pog:"));
+        assert!(s.contains("╭─ @Alice: hello **world**"));
+        assert!(s.contains("📎 cat.png (200 KB)"));
+        assert!(s.contains("(edited)"));
+        assert!(s.contains("fn main() {}"));
+        assert!(s.contains("draft text"));
+        assert!(s.contains("online as tester"));
+        assert!(s.contains("This is the beginning of #general."));
+    }
+
+    #[tokio::test]
+    async fn renders_dm_list_and_help() {
+        let mut app = app();
+        app.guild_idx = 0;
+        app.focus = Focus::Channels;
+        let s = screen(&mut app, 90, 24);
+        println!("{s}");
+        assert!(s.contains("@ Alice, bob"));
+        assert!(s.contains("Welcome to chinwag"));
+        app.show_help = true;
+        let s = screen(&mut app, 90, 30);
+        assert!(s.contains("reply to selected message"));
+    }
+
+    #[tokio::test]
+    async fn tiny_terminal_does_not_panic() {
+        let mut app = app();
+        app.guild_idx = 1;
+        app.open = Some(Id(3001));
+        for (w, h) in [(20, 5), (40, 8), (60, 10), (1, 1)] {
+            let _ = screen(&mut app, w, h);
+        }
+    }
+}
