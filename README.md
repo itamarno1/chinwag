@@ -54,9 +54,7 @@ Alpha. What works:
 - **Voice channels (new, alpha):** join with Enter, see who's connected and
   who's talking, mute (`m`), deafen (`D`) and leave (`X`). Audio is
   end-to-end encrypted with Discord's DAVE protocol. You transmit when your
-  mic picks up speech (voice activity); headphones avoid echo. If someone is
-  talking but none of their audio arrives (a known DAVE hiccup), chinwag
-  leaves and rejoins the channel by itself.
+  mic picks up speech (voice activity); headphones avoid echo.
 - **Settings (`,`):** mic sensitivity with a live level meter, microphone
   and speakers, joining voice muted, stream quality and notifications. See
   [Settings](#settings).
@@ -148,7 +146,6 @@ mic_threshold_db = -50   # level that turns your mic on; lower = more sensitive
 # input_device = "pipewire:alsa_input.pci-0000_00_1f.3.analog-stereo"
 # output_device = "..."  # leave out to follow the system default
 join_muted = false
-auto_rejoin = true       # rejoin when someone's audio stops arriving
 
 [stream]
 quality = "720p30"       # 480p30 … 1440p60; above 720p30 needs Nitro

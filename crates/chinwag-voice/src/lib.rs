@@ -56,8 +56,10 @@ pub struct VoiceSettings {
     pub muted: bool,
     pub deaf: bool,
     pub devices: DeviceChoice,
-    /// Report `VoiceEvent::Stalled` when someone is talking but none of
-    /// their audio arrives.
+    /// Report `VoiceEvent::Stalled` when someone is flagged as speaking but
+    /// none of their audio arrives. Off by default: Discord clients keep the
+    /// speaking flag set while silent, so a quiet person looks the same as a
+    /// stalled one (it caused rejoin loops in channels with quiet people).
     pub detect_stalls: bool,
 }
 
@@ -68,7 +70,7 @@ impl Default for VoiceSettings {
             muted: false,
             deaf: false,
             devices: DeviceChoice::default(),
-            detect_stalls: true,
+            detect_stalls: false,
         }
     }
 }

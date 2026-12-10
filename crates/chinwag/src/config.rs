@@ -102,12 +102,12 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 10] = [
+    /// Settings shown in the settings screen.
+    pub const ALL: [Key; 9] = [
         Key::MicThreshold,
         Key::InputDevice,
         Key::OutputDevice,
         Key::JoinMuted,
-        Key::AutoRejoin,
         Key::StreamQuality,
         Key::StreamAudio,
         Key::WatchIn,
@@ -150,9 +150,6 @@ mic_threshold_db = -50
 # output_device = ""
 # Start muted when you join a voice channel.
 join_muted = false
-# Leave and rejoin voice by itself when someone is talking but none of
-# their audio arrives (an end-to-end encryption hiccup).
-auto_rejoin = true
 
 [stream]
 # Screen share quality: 480p30, 720p30 (the limit without Nitro), 720p60,
@@ -287,8 +284,14 @@ fn parse(text: &str) -> Result<(Settings, Vec<String>), String> {
     let mut warnings = Vec::new();
     // Unknown keys are kept but reported, so typos don't go unnoticed.
     for (section, item) in doc.iter() {
-        let known: Vec<&str> =
-            Key::ALL.iter().map(|k| k.path()).filter(|(s, _)| *s == section).map(|(_, k)| k).collect();
+        // auto_rejoin is no longer shown (stall detection is off) but still accepted.
+        let known: Vec<&str> = Key::ALL
+            .iter()
+            .chain([Key::AutoRejoin].iter())
+            .map(|k| k.path())
+            .filter(|(s, _)| *s == section)
+            .map(|(_, k)| k)
+            .collect();
         if known.is_empty() {
             warnings.push(format!("Unknown config section [{section}]"));
             continue;

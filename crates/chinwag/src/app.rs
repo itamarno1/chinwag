@@ -2020,8 +2020,9 @@ impl App {
             muted: self.voice_muted || self.voice_deaf,
             deaf: self.voice_deaf,
             devices: self.device_choice(),
-            // Always detect; `on_voice_stall` decides whether to rejoin.
-            detect_stalls: true,
+            // Off: the speaking flag can't tell quiet people from a stalled
+            // call, which caused rejoin loops. Needs packet-level evidence.
+            detect_stalls: false,
         };
         let tx = self.tx.clone();
         tokio::spawn(async move {
