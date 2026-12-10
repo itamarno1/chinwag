@@ -2,11 +2,13 @@
 
 mod app;
 mod auth;
+mod config;
 mod fuzzy;
 mod input;
 mod login;
 mod notify;
 mod render;
+mod settings;
 mod ui;
 
 use anyhow::{Context, Result};
@@ -28,11 +30,15 @@ USAGE:
     chinwag --logout     remove the saved token from the keyring
     chinwag --version    print the version
 
+SETTINGS:
+    Press , in chinwag, or edit ~/.config/chinwag/config.toml.
+
 ENVIRONMENT:
+    CHINWAG_CONFIG         use another config file
+    CHINWAG_NOTIFICATIONS  set to 0 to turn off desktop notifications (overrides the config)
+    CHINWAG_STREAM_QUALITY screen share quality, e.g. 1080p60 (overrides the config)
     CHINWAG_TOKEN          use this token instead of the keyring (not saved)
     CHINWAG_BUILD_NUMBER   override the Discord client build number
-    CHINWAG_NOTIFICATIONS  set to 0 to turn off desktop notifications
-    CHINWAG_STREAM_QUALITY screen share quality, e.g. 720p30 (default), 1080p60
     CHINWAG_STREAM_SOURCE  set to test to stream a test pattern instead
     RUST_LOG               log filter, e.g. chinwag=debug (default: info)
 
@@ -199,7 +205,15 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let (client, client_events) = Client::start(http.clone());
-    let mut app = app::App::new(client, persist, tx);
+    let config = config::Config::load();
+    for w in &config.warnings {
+        tracing::warn!("config: {w}");
+    }
+    let config_warning = config.warnings.first().cloned();
+    let mut app = app::App::new(client, config, persist, tx);
+    if let Some(w) = config_warning {
+        app.error(w);
+    }
 
     if entered
         && persist

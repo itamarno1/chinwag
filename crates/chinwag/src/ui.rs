@@ -1,7 +1,11 @@
 //! Drawing. Reads the store under a short-lived lock and renders the panes.
 
-use crate::app::{App, Compose, Conn, EntryKind, Focus, StreamPhase, SwitchKind, Switcher, VoicePhase, entries_for};
+use crate::app::{
+    App, Compose, Conn, EntryKind, Focus, StreamPhase, SwitchKind, Switcher, VoicePhase, display_path, entries_for,
+};
+use crate::config::Key;
 use crate::render::{self, Ctx, dim};
+use crate::settings;
 use chinwag_core::Store;
 use chinwag_core::model::Message;
 use ratatui::Frame;
@@ -29,6 +33,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_status(f, app, &st, status);
     if let Some(sw) = &app.switcher {
         draw_switcher(f, sw, area);
+    }
+    if app.settings.is_some() {
+        draw_settings(f, app, area);
     }
     if app.show_help {
         draw_help(f, area);
@@ -126,6 +133,170 @@ fn draw_switcher(f: &mut Frame, sw: &Switcher, area: Rect) {
         })
         .collect();
     f.render_widget(Paragraph::new(lines), list_area);
+}
+
+/// The level meter covers this range (dBFS).
+const METER_RANGE: (f32, f32) = (-90.0, -10.0);
+
+/// A bar from -90 to -10 dBFS with the threshold marked.
+fn meter_line(level: f32, active: bool, threshold: f32, width: usize, from_call: bool) -> Line<'static> {
+    let (lo, hi) = METER_RANGE;
+    let pos = |db: f32| (((db - lo) / (hi - lo)).clamp(0.0, 1.0) * width as f32).round() as usize;
+    let (filled, mark) = (pos(level), pos(threshold).min(width.saturating_sub(1)));
+    let bar_style = if active { Style::new().fg(Color::Green) } else { Style::new().fg(Color::Gray) };
+    let mut spans = vec![Span::styled("▕", dim())];
+    for i in 0..width {
+        spans.push(if i == mark {
+            Span::styled("┃", Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        } else if i < filled {
+            Span::styled("█", bar_style)
+        } else {
+            Span::styled("░", Style::new().fg(Color::DarkGray))
+        });
+    }
+    spans.push(Span::styled("▏", dim()));
+    let shown = if level <= lo { "  -∞ dB".to_string() } else { format!("{level:>4.0} dB") };
+    spans.push(Span::styled(format!(" {shown} "), Style::new().fg(Color::Gray)));
+    let state = match (active, from_call) {
+        (true, true) => Span::styled("talking", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)),
+        (true, false) => Span::styled("mic on", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)),
+        (false, _) => Span::styled("quiet", dim()),
+    };
+    spans.push(state);
+    Line::from(spans)
+}
+
+fn draw_settings(f: &mut Frame, app: &App, area: Rect) {
+    let Some(view) = &app.settings else { return };
+    let cfg = &app.config;
+    let w = 78.min(area.width.saturating_sub(2));
+    let inner_w = w.saturating_sub(2) as usize;
+    let label_w = 24;
+    let value_w = inner_w.saturating_sub(label_w + 6);
+    let selected = view.key();
+
+    let mut lines: Vec<Line> = Vec::new();
+    let mut section = "";
+    for key in Key::ALL {
+        if settings::section(key) != section {
+            section = settings::section(key);
+            if !lines.is_empty() {
+                lines.push(Line::raw(""));
+            }
+            lines.push(Line::from(Span::styled(
+                format!(" {section}"),
+                Style::new().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
+            )));
+        }
+        let is_sel = key == selected;
+        let value = truncate(&settings::value_text(cfg, view, key), value_w);
+        let value_style = if is_sel {
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::Gray)
+        };
+        let mut spans = vec![
+            Span::styled(if is_sel { " › " } else { "   " }, Style::new().fg(Color::Cyan)),
+            Span::styled(format!("{:<label_w$}", settings::label(key)), Style::new().fg(Color::White)),
+        ];
+        if is_sel {
+            spans.push(Span::styled("◂ ", Style::new().fg(Color::Cyan)));
+            spans.push(Span::styled(value, value_style));
+            spans.push(Span::styled(" ▸", Style::new().fg(Color::Cyan)));
+        } else {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(value, value_style));
+        }
+        if cfg.overridden_by(key).is_some() {
+            spans.push(Span::styled(" (env)", Style::new().fg(Color::Yellow)));
+        }
+        let mut line = Line::from(spans);
+        if is_sel {
+            let used: usize = line.spans.iter().map(|s| s.content.width()).sum();
+            line.spans.push(Span::raw(" ".repeat(inner_w.saturating_sub(used))));
+            line.style = Style::new().bg(SELECTED_BG);
+        }
+        lines.push(line);
+        if key == Key::MicThreshold {
+            let threshold = cfg.settings.voice.mic_threshold_db;
+            let meter = match app.mic_meter() {
+                Some((_, _, Some(problem), _)) => Line::from(Span::styled(
+                    format!("     {}", truncate(&problem, inner_w - 5)),
+                    Style::new().fg(Color::Red),
+                )),
+                Some((level, active, None, from_call)) => {
+                    let bar_w = inner_w.saturating_sub(5 + 2 + 9 + 8);
+                    let mut l = meter_line(level, active, threshold, bar_w, from_call);
+                    l.spans.insert(0, Span::raw("     "));
+                    l
+                }
+                None => Line::from(Span::styled("     Select this row to test your microphone", dim())),
+            };
+            lines.push(meter);
+        }
+    }
+
+    // Help for the selected setting.
+    lines.push(Line::from(Span::styled("─".repeat(inner_w), Style::new().fg(Color::DarkGray))));
+    let mut help: Vec<String> = vec![settings::help(selected).to_string()];
+    if matches!(selected, Key::InputDevice | Key::OutputDevice) {
+        let id = if selected == Key::InputDevice {
+            &cfg.settings.voice.input_device
+        } else {
+            &cfg.settings.voice.output_device
+        };
+        if let Some(id) = id {
+            help.push(format!("ID: {id}"));
+        }
+    }
+    if let Some(var) = cfg.overridden_by(selected) {
+        help.push(format!("{var} sets this for this run; a change here is saved and used instead."));
+    }
+    let help_style = Style::new().fg(Color::Gray);
+    for h in help {
+        for row in wrap_text(&h, inner_w.saturating_sub(2)) {
+            lines.push(Line::from(Span::styled(format!(" {row}"), help_style)));
+        }
+    }
+    let footer = match &view.message {
+        Some((m, true)) => Span::styled(format!(" {}", truncate(m, inner_w - 1)), Style::new().fg(Color::Red)),
+        Some((m, false)) => Span::styled(format!(" {}", truncate(m, inner_w - 1)), Style::new().fg(Color::Green)),
+        None => Span::styled(format!(" File: {}", cfg.path().map_or("(not saved)".into(), display_path)), dim()),
+    };
+    lines.push(Line::from(footer));
+
+    let h = (lines.len() as u16 + 2).min(area.height);
+    let [v] = Layout::vertical([Constraint::Length(h)]).flex(Flex::Center).areas(area);
+    let [rect] = Layout::horizontal([Constraint::Length(w)]).flex(Flex::Center).areas(v);
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(Color::Cyan))
+        .title(" Settings ")
+        .title_bottom(Line::from(Span::styled(" ↑↓ choose · ←→ change · Esc close ", dim())));
+    // Keep the selected row visible on short terminals.
+    let inner_h = h.saturating_sub(2) as usize;
+    let sel_line = lines.iter().position(|l| l.spans.first().is_some_and(|s| s.content == " › ")).unwrap_or(0);
+    let scroll = (sel_line + 2).saturating_sub(inner_h);
+    f.render_widget(Paragraph::new(lines).block(block).scroll((scroll as u16, 0)), rect);
+}
+
+/// Word-wraps plain text to `width` columns.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut rows = vec![String::new()];
+    for word in text.split_whitespace() {
+        let row = rows.last_mut().expect("never empty");
+        if !row.is_empty() && row.width() + 1 + word.width() > width {
+            rows.push(word.to_string());
+        } else {
+            if !row.is_empty() {
+                row.push(' ');
+            }
+            row.push_str(word);
+        }
+    }
+    rows
 }
 
 fn pane(title: Line<'static>, focused: bool) -> Block<'static> {
@@ -553,7 +724,7 @@ fn draw_status(f: &mut Frame, app: &App, st: &Store, area: Rect) {
         left.push(Span::styled(format!("  {msg}"), style));
     }
     let hints = match app.focus {
-        Focus::Guilds | Focus::Channels => "j/k move · Enter open · Ctrl+K jump · ? help · q quit ",
+        Focus::Guilds | Focus::Channels => "j/k move · Enter open · Ctrl+K jump · , settings · ? help · q quit ",
         Focus::Messages => "r reply · e edit · d delete · o open link · Esc back ",
         Focus::Input => "Enter send · Alt+Enter newline · Esc back · Tab pane ",
     };
@@ -568,6 +739,7 @@ fn draw_status(f: &mut Frame, app: &App, st: &Store, area: Rect) {
 fn draw_help(f: &mut Frame, area: Rect) {
     let keys: &[(&str, &str)] = &[
         ("Ctrl+K", "jump to a channel, DM or server"),
+        (",", "settings (mic, devices, notifications…)"),
         ("Tab / Shift+Tab", "next / previous pane"),
         ("h j k l, arrows", "move; h/l switch panes"),
         ("Enter", "open server / channel, send message"),
@@ -667,7 +839,7 @@ mod tests {
             st.insert_history(Id(3001), msgs, 50);
         }
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App::new(client, false, tx);
+        let mut app = App::new(client, crate::config::Config::in_memory(), false, tx);
         app.conn = Conn::Online;
         app
     }
@@ -728,11 +900,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn renders_settings() {
+        let mut app = app();
+        let dev = |id: &str, name: &str| chinwag_voice::DeviceInfo { id: id.into(), name: name.into() };
+        let mut view = crate::settings::SettingsView::new(vec![dev("pw:mic", "USB Mic")], vec![]);
+        app.config.settings.voice.input_device = Some("pw:mic".into());
+        view.selected = 1;
+        app.settings = Some(view);
+        let s = screen(&mut app, 100, 40);
+        println!("{s}");
+        assert!(s.contains("Settings"));
+        assert!(s.contains("Mic sensitivity"));
+        assert!(s.contains("-50 dB"));
+        assert!(s.contains("› Microphone"));
+        assert!(s.contains("◂ USB Mic ▸"));
+        assert!(s.contains("ID: pw:mic"));
+        assert!(s.contains("Select this row to test your microphone"));
+        assert!(s.contains("Stream quality"));
+        assert!(s.contains("720p30"));
+        assert!(s.contains("Show message text"));
+        assert!(s.contains("(not saved)"));
+        // A tiny terminal keeps the selection on screen.
+        app.settings.as_mut().unwrap().selected = Key::ALL.len() - 1;
+        let s = screen(&mut app, 50, 10);
+        assert!(s.contains("› Show message text"), "{s}");
+    }
+
+    #[test]
+    fn meter_marks_threshold() {
+        let l = meter_line(-50.0, true, -50.0, 20, true);
+        let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.starts_with("▕██████████┃"), "{text}");
+        assert!(text.ends_with("talking"));
+        let quiet: String =
+            meter_line(-200.0, false, -30.0, 10, false).spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(quiet.contains("-∞ dB") && quiet.ends_with("quiet"), "{quiet}");
+    }
+
+    #[tokio::test]
     async fn tiny_terminal_does_not_panic() {
         let mut app = app();
         app.guild_idx = 1;
         app.open = Some(Id(3001));
         for (w, h) in [(20, 5), (40, 8), (60, 10), (1, 1)] {
+            let _ = screen(&mut app, w, h);
+        }
+        app.settings = Some(crate::settings::SettingsView::new(vec![], vec![]));
+        for (w, h) in [(20, 5), (40, 8), (60, 10), (1, 1), (3, 3)] {
             let _ = screen(&mut app, w, h);
         }
     }

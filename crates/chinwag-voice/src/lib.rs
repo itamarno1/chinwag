@@ -8,14 +8,19 @@
 
 mod audio;
 mod mic;
+mod stall;
+
+pub use audio::{DeviceChoice, DeviceInfo, METER_FLOOR_DB, MicTest, list_devices};
 
 use async_trait::async_trait;
-use audio::{AudioIo, Shared};
+use audio::{AudioIo, AudioSlot, Shared};
 use songbird::driver::{Channels, DecodeConfig, DecodeMode, SampleRate};
 use songbird::events::context_data::DisconnectData;
 use songbird::id::{ChannelId, GuildId, UserId};
 use songbird::input::RawAdapter;
+use songbird::model::SpeakingState;
 use songbird::{Config, ConnectionInfo, CoreEvent, Driver, Event, EventContext, EventHandler};
+use stall::StallDetector;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::atomic::Ordering;
@@ -41,17 +46,30 @@ pub struct ConnectInfo {
     pub token: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Default microphone level (dBFS) that opens the voice gate.
+pub const DEFAULT_THRESHOLD_DB: f32 = -50.0;
+
+#[derive(Debug, Clone)]
 pub struct VoiceSettings {
     /// Microphone level (dBFS) that opens the voice gate.
     pub threshold_db: f32,
     pub muted: bool,
     pub deaf: bool,
+    pub devices: DeviceChoice,
+    /// Report `VoiceEvent::Stalled` when someone is talking but none of
+    /// their audio arrives.
+    pub detect_stalls: bool,
 }
 
 impl Default for VoiceSettings {
     fn default() -> Self {
-        Self { threshold_db: -50.0, muted: false, deaf: false }
+        Self {
+            threshold_db: DEFAULT_THRESHOLD_DB,
+            muted: false,
+            deaf: false,
+            devices: DeviceChoice::default(),
+            detect_stalls: true,
+        }
     }
 }
 
@@ -69,6 +87,12 @@ pub enum VoiceEvent {
     SelfSpeaking(bool),
     /// Microphone or speaker trouble; the call itself continues.
     AudioProblem(String),
+    /// Discord says this user is talking, but none of their audio has
+    /// arrived for a while. Usually a DAVE (end-to-end encryption) stall
+    /// that only leaving and rejoining fixes (songbird issue #310).
+    Stalled {
+        user_id: u64,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -87,7 +111,7 @@ pub struct VoiceSession {
     driver: Arc<tokio::sync::Mutex<Driver>>,
     shared: Arc<Shared>,
     gate: JoinHandle<()>,
-    _audio: Option<AudioIo>,
+    audio: AudioSlot,
 }
 
 impl Drop for VoiceSession {
@@ -118,22 +142,25 @@ impl VoiceSession {
         let shared = Arc::new(Shared::new(settings.threshold_db, settings.muted, settings.deaf));
 
         let problem_tx = tx.clone();
-        let audio = match AudioIo::start(shared.clone(), move |p| {
+        let problem: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |p: String| {
             tracing::warn!("audio: {p}");
             let _ = problem_tx.send(VoiceEvent::AudioProblem(p));
-        }) {
+        });
+        let p = problem.clone();
+        let audio = match AudioIo::start(shared.clone(), settings.devices.clone(), true, move |m| p(m)) {
             Ok(a) => Some(a),
             Err(e) => {
-                let _ = tx.send(VoiceEvent::AudioProblem(format!("Audio unavailable: {e}")));
+                problem(format!("Audio unavailable: {e}"));
                 None
             }
         };
+        let audio = AudioSlot::new(shared.clone(), audio, true, problem);
 
         let config =
             Config::default().decode_mode(DecodeMode::Decode(DecodeConfig::new(Channels::Stereo, SampleRate::Hz48000)));
         let mut driver = Driver::new(config);
-        let handler =
-            Handler { tx: tx.clone(), shared: shared.clone(), state: Arc::new(Mutex::new(RecvState::default())) };
+        let state = RecvState { detect_stalls: settings.detect_stalls, ..RecvState::default() };
+        let handler = Handler { tx: tx.clone(), shared: shared.clone(), state: Arc::new(Mutex::new(state)) };
         for ev in [
             CoreEvent::DriverConnect,
             CoreEvent::DriverReconnect,
@@ -156,7 +183,7 @@ impl VoiceSession {
 
         let driver = Arc::new(tokio::sync::Mutex::new(driver));
         let gate = tokio::spawn(run_gate(driver.clone(), shared.clone(), tx));
-        Ok((VoiceSession { driver, shared, gate, _audio: audio }, rx))
+        Ok((VoiceSession { driver, shared, gate, audio }, rx))
     }
 
     pub fn set_mute(&self, muted: bool) {
@@ -173,6 +200,21 @@ impl VoiceSession {
     /// Microphone level (dBFS) that opens the voice gate.
     pub fn set_threshold_db(&self, db: f32) {
         self.shared.set_threshold_db(db);
+    }
+
+    /// Reopens the microphone and speakers on other devices.
+    pub fn set_devices(&self, devices: DeviceChoice) {
+        self.audio.reopen(devices);
+    }
+
+    /// Microphone level in dBFS (with a slow fall-off, for drawing a meter).
+    pub fn mic_level_db(&self) -> f32 {
+        self.shared.level_db()
+    }
+
+    /// Whether the microphone is loud enough to transmit (ignores mute).
+    pub fn mic_active(&self) -> bool {
+        self.shared.voice_active.load(Ordering::Relaxed)
     }
 
     pub async fn leave(self) {
@@ -203,6 +245,8 @@ struct RecvState {
     last_loud: HashMap<u32, Instant>,
     speaking: HashSet<u64>,
     mix: Vec<f32>,
+    detect_stalls: bool,
+    stalls: StallDetector,
 }
 
 #[derive(Clone)]
@@ -231,12 +275,19 @@ impl EventHandler for Handler {
                 let _ = self.tx.send(VoiceEvent::Disconnected(describe(d)));
             }
             EventContext::SpeakingStateUpdate(s) => {
+                let mut st = audio::lock(&self.state);
                 if let Some(u) = s.user_id {
-                    audio::lock(&self.state).ssrc_user.insert(s.ssrc, u.0);
+                    st.ssrc_user.insert(s.ssrc, u.0);
                 }
+                tracing::debug!(ssrc = s.ssrc, user = ?s.user_id, flags = ?s.speaking, "speaking update");
+                st.stalls.signal(s.ssrc, s.speaking.contains(SpeakingState::MICROPHONE), Instant::now());
             }
             EventContext::ClientDisconnect(c) => {
                 let mut st = audio::lock(&self.state);
+                let gone: Vec<u32> = st.ssrc_user.iter().filter(|(_, u)| **u == c.user_id.0).map(|(s, _)| *s).collect();
+                for ssrc in gone {
+                    st.stalls.forget(ssrc);
+                }
                 st.ssrc_user.retain(|_, u| *u != c.user_id.0);
                 if st.speaking.remove(&c.user_id.0) {
                     let _ = self.tx.send(VoiceEvent::Speaking { user_id: c.user_id.0, speaking: false });
@@ -248,6 +299,9 @@ impl EventHandler for Handler {
                 let now = Instant::now();
                 st.mix.clear();
                 for (ssrc, data) in &tick.speaking {
+                    if data.packet.is_some() {
+                        st.stalls.audio(*ssrc);
+                    }
                     let Some(pcm) = data.decoded_voice.as_ref().filter(|p| !p.is_empty()) else { continue };
                     if st.mix.len() < pcm.len() {
                         st.mix.resize(pcm.len(), 0.0);
@@ -283,6 +337,20 @@ impl EventHandler for Handler {
                 }
                 st.speaking = active;
                 st.last_loud.retain(|_, t| now.duration_since(*t) < Duration::from_secs(2));
+                // While deafened Discord may stop sending us audio on purpose.
+                if self.shared.deaf.load(Ordering::Relaxed) || !st.detect_stalls {
+                    st.stalls.clear();
+                } else {
+                    for ssrc in st.stalls.check(now) {
+                        match st.ssrc_user.get(&ssrc) {
+                            Some(&user_id) => {
+                                tracing::warn!(ssrc, user_id, "voice stall: speaking but no audio arrives");
+                                let _ = self.tx.send(VoiceEvent::Stalled { user_id });
+                            }
+                            None => tracing::warn!(ssrc, "voice stall for an unknown SSRC"),
+                        }
+                    }
+                }
             }
             _ => {}
         }

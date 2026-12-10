@@ -35,21 +35,26 @@ Alpha. What works:
   pick a screen or window in your desktop's sharing dialog, and you're live.
   `P` pauses, `S` stops. Video is H.264 (encoded on the CPU with OpenH264)
   and end-to-end encrypted with DAVE. Default quality is 720p30 (Discord's
-  limit without Nitro); set `CHINWAG_STREAM_QUALITY=1080p60` for more.
+  limit without Nitro); choose more in the settings.
 - **Quick switcher (Ctrl+K):** jump to any channel, DM or server by typing
   part of its name. Start with `@`, `#` or `*` to search only DMs,
   channels or servers.
 - **Desktop notifications** for DMs and mentions (respecting your mutes),
-  except for the channel you're looking at. Set `CHINWAG_NOTIFICATIONS=0` to
-  turn them off.
+  except for the channel you're looking at. They can be turned off, or set to
+  hide the message text, in the settings.
 - **Voice channels (new, alpha):** join with Enter, see who's connected and
   who's talking, mute (`m`), deafen (`D`) and leave (`X`). Audio is
   end-to-end encrypted with Discord's DAVE protocol. You transmit when your
-  mic picks up speech (voice activity); headphones avoid echo.
+  mic picks up speech (voice activity); headphones avoid echo. If someone is
+  talking but none of their audio arrives (a known DAVE hiccup), chinwag
+  leaves and rejoins the channel by itself.
+- **Settings (`,`):** mic sensitivity with a live level meter, microphone
+  and speakers, joining voice muted, stream quality and notifications. See
+  [Settings](#settings).
 
 Not yet: watching other people's streams, stream audio, DM calls, camera,
 captcha prompts, threads and forum channels, member list,
-reactions, image previews, desktop notifications, server folders.
+reactions, image previews, server folders.
 
 ## Install
 
@@ -114,8 +119,41 @@ then not saved anywhere).
 | `Enter` on a 🔊 channel | Join voice |
 | `m` / `D` / `X` | Mute / deafen / leave voice |
 | `S` / `P` | Share your screen (Go Live) or stop / pause |
+| `,` | Settings |
 | `?` | Help |
 | `q`, `Ctrl+C` | Quit |
+
+## Settings
+
+Press `,` to open the settings. `↑`/`↓` choose a setting, `←`/`→` change
+it (`Shift` for 5 dB steps on the mic sensitivity), `Esc` closes. Changes
+apply right away (including new audio devices during a call) and are saved
+to `~/.config/chinwag/config.toml`, which you can also edit by hand:
+
+```toml
+[voice]
+mic_threshold_db = -50   # level that turns your mic on; lower = more sensitive
+# input_device = "pipewire:alsa_input.pci-0000_00_1f.3.analog-stereo"
+# output_device = "..."  # leave out to follow the system default
+join_muted = false
+auto_rejoin = true       # rejoin when someone's audio stops arriving
+
+[stream]
+quality = "720p30"       # 480p30 … 1440p60; above 720p30 needs Nitro
+
+[notifications]
+enabled = true
+show_text = true
+```
+
+The mic sensitivity row shows a level meter: talk normally and set the line
+so the bar passes it while you speak and stays below it when you're quiet.
+Outside a call the meter opens your microphone locally; nothing is sent.
+
+With PipeWire running, the device list shows PipeWire's devices by name;
+otherwise it lists ALSA devices. The environment variables
+`CHINWAG_NOTIFICATIONS=0` and `CHINWAG_STREAM_QUALITY` still work and
+override the file for one run; `CHINWAG_CONFIG` points to another file.
 
 ## Troubleshooting
 

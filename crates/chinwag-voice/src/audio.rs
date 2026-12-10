@@ -8,7 +8,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, StreamConfig};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,10 @@ const MIC_MAX: usize = (RATE as usize * 2 * 60) / 1000;
 const PLAY_MAX: usize = (RATE as usize * 2 * 300) / 1000;
 /// How long the voice gate stays open after the last loud sample.
 const VAD_HANGOVER: Duration = Duration::from_millis(400);
+/// How fast the level meter falls back after a peak (dB per second).
+const METER_FALL_DB_PER_SEC: f32 = 40.0;
+/// Lowest level the meter reports.
+pub const METER_FLOOR_DB: f32 = -100.0;
 
 pub(crate) struct Shared {
     pub mic: Mutex<VecDeque<f32>>,
@@ -29,6 +33,8 @@ pub(crate) struct Shared {
     pub voice_active: AtomicBool,
     /// Voice-activity threshold in dBFS, stored as f32 bits.
     threshold_db: AtomicU32,
+    /// Microphone level for the meter (dBFS, f32 bits), with a slow fall-off.
+    level_db: AtomicU32,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -44,6 +50,7 @@ impl Shared {
             deaf: AtomicBool::new(deaf),
             voice_active: AtomicBool::new(false),
             threshold_db: AtomicU32::new(threshold_db.to_bits()),
+            level_db: AtomicU32::new(METER_FLOOR_DB.to_bits()),
         }
     }
 
@@ -53,6 +60,14 @@ impl Shared {
 
     pub fn set_threshold_db(&self, db: f32) {
         self.threshold_db.store(db.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn level_db(&self) -> f32 {
+        f32::from_bits(self.level_db.load(Ordering::Relaxed))
+    }
+
+    fn set_level_db(&self, db: f32) {
+        self.level_db.store(db.to_bits(), Ordering::Relaxed);
     }
 
     /// Adds received audio (stereo i16) to the playback buffer.
@@ -98,6 +113,121 @@ impl Resampler {
     }
 }
 
+/// An audio device as shown in the settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Stable ID to save in the config, e.g. `alsa:pipewire`.
+    pub id: String,
+    /// Human-readable name.
+    pub name: String,
+}
+
+/// The host for the system default devices: ALSA, which PipeWire and
+/// PulseAudio both serve on desktop Linux.
+fn default_host() -> cpal::Host {
+    cpal::host_from_id(cpal::HostId::Alsa).unwrap_or_else(|_| cpal::default_host())
+}
+
+/// The PipeWire host, if PipeWire is running.
+fn pipewire_host() -> Option<cpal::Host> {
+    if !cpal::available_hosts().contains(&cpal::HostId::PipeWire) {
+        return None;
+    }
+    cpal::host_from_id(cpal::HostId::PipeWire).ok()
+}
+
+/// Lists microphones and speakers: PipeWire's sources and sinks when
+/// PipeWire runs, otherwise ALSA devices (minus surround/digital variants).
+pub fn list_devices() -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
+    let (host, pipewire) = match pipewire_host() {
+        Some(h) => (h, true),
+        None => (default_host(), false),
+    };
+    let Ok(devices) = host.devices() else { return (Vec::new(), Vec::new()) };
+    let (mut inputs, mut outputs, mut monitors) = (Vec::new(), Vec::new(), Vec::new());
+    for d in devices {
+        let Ok(id) = d.id() else { continue };
+        let id = id.to_string();
+        let raw = id.split_once(':').map_or(id.as_str(), |(_, r)| r);
+        let skip: &[&str] = if pipewire {
+            // Pseudo-devices that follow the default; "System default" covers them.
+            &["sink_default", "input_default", "output_default"]
+        } else {
+            &["surround", "iec958", "dmix", "dsnoop", "front:", "rear:", "center_lfe", "side:", "null"]
+        };
+        if skip.iter().any(|p| raw.starts_with(p)) {
+            continue;
+        }
+        let desc = d.description().ok();
+        let name = desc.as_ref().map_or_else(|| raw.to_string(), |x| x.name().to_string());
+        if !pipewire {
+            let info = DeviceInfo { id, name };
+            if d.supports_input() {
+                inputs.push(info.clone());
+            }
+            if d.supports_output() {
+                outputs.push(info);
+            }
+            continue;
+        }
+        // PipeWire: sinks show up as duplex (their monitor can be recorded),
+        // sources as input, and other apps' streams as input or output.
+        let direction = desc.as_ref().map(|x| x.direction());
+        let has_driver = desc.as_ref().is_some_and(|x| x.driver().is_some());
+        match direction {
+            Some(cpal::DeviceDirection::Duplex) => {
+                outputs.push(DeviceInfo { id: id.clone(), name: name.clone() });
+                monitors.push(DeviceInfo { id, name: format!("Monitor of {name}") });
+            }
+            // App streams are usually named after the app ("firefox"); real
+            // sources have a driver or a structured name ("bluez_input.…").
+            Some(cpal::DeviceDirection::Input) if has_driver || raw.contains(['.', ':']) => {
+                inputs.push(DeviceInfo { id, name });
+            }
+            _ => {}
+        }
+    }
+    inputs.extend(monitors);
+    (inputs, outputs)
+}
+
+/// Finds a device by saved ID (or, failing that, by name). `None` = default.
+fn pick_device(wanted: Option<&str>, input: bool) -> (Option<cpal::Device>, Option<String>) {
+    let alsa = default_host();
+    let default = || if input { alsa.default_input_device() } else { alsa.default_output_device() };
+    let Some(wanted) = wanted.map(str::trim).filter(|w| !w.is_empty()) else { return (default(), None) };
+    let host = match wanted.parse::<cpal::DeviceId>().map(|id| id.host()) {
+        Ok(cpal::HostId::PipeWire) => pipewire_host(),
+        Ok(_) => Some(default_host()),
+        // A bare name: look on PipeWire first, as `list_devices` does.
+        Err(_) => pipewire_host().or_else(|| Some(default_host())),
+    };
+    let found = host.as_ref().and_then(|h| h.devices().ok()).and_then(|mut it| {
+        it.find(|d| {
+            let side_ok = if input { d.supports_input() } else { d.supports_output() };
+            side_ok
+                && (d.id().is_ok_and(|id| id.to_string() == wanted)
+                    || d.description().is_ok_and(|x| x.name().eq_ignore_ascii_case(wanted)))
+        })
+    });
+    match found {
+        Some(d) => (Some(d), None),
+        None => {
+            let what = if input { "Microphone" } else { "Speakers" };
+            (default(), Some(format!("{what} \"{wanted}\" not found; using the default")))
+        }
+    }
+}
+
+/// Which devices to open.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceChoice {
+    /// Device ID or name for the microphone; `None` = system default.
+    pub input: Option<String>,
+    /// Device ID or name for the speakers; `None` = system default.
+    pub output: Option<String>,
+}
+
 /// Owns the cpal streams on a dedicated thread (cpal streams aren't `Send`).
 pub(crate) struct AudioIo {
     stop: Option<std::sync::mpsc::Sender<()>>,
@@ -114,18 +244,26 @@ impl Drop for AudioIo {
 }
 
 impl AudioIo {
-    /// Opens the default mic and speakers. Problems with one side are
-    /// reported through `problem` and don't stop the other.
-    pub fn start(shared: Arc<Shared>, problem: impl Fn(String) + Send + Sync + 'static) -> Result<Self, String> {
+    /// Opens the mic and (if `with_output`) the speakers. Problems with one
+    /// side are reported through `problem` and don't stop the other.
+    pub fn start(
+        shared: Arc<Shared>,
+        devices: DeviceChoice,
+        with_output: bool,
+        problem: impl Fn(String) + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let problem = Arc::new(problem);
         let thread = std::thread::Builder::new()
             .name("chinwag-audio".into())
             .spawn(move || {
-                let host = cpal::default_host();
                 let p = problem.clone();
-                let input = match host.default_input_device() {
+                let (in_dev, warn) = pick_device(devices.input.as_deref(), true);
+                if let Some(w) = warn {
+                    p(w);
+                }
+                let input = match in_dev {
                     Some(d) => {
                         build_input(&d, shared.clone(), p.clone()).map_err(|e| p(format!("Microphone: {e}"))).ok()
                     }
@@ -134,7 +272,13 @@ impl AudioIo {
                         None
                     }
                 };
-                let output = match host.default_output_device() {
+                let (out_dev, warn) =
+                    if with_output { pick_device(devices.output.as_deref(), false) } else { (None, None) };
+                if let Some(w) = warn {
+                    p(w);
+                }
+                let output = match out_dev {
+                    _ if !with_output => None,
                     Some(d) => {
                         build_output(&d, shared.clone(), p.clone()).map_err(|e| p(format!("Speakers: {e}"))).ok()
                     }
@@ -143,7 +287,7 @@ impl AudioIo {
                         None
                     }
                 };
-                if input.is_none() && output.is_none() {
+                if input.is_none() && (output.is_none() || !with_output) {
                     let _ = ready_tx.send(Err("no usable audio devices".into()));
                     return;
                 }
@@ -165,6 +309,101 @@ impl AudioIo {
     }
 }
 
+/// The audio streams of a call or mic test, which can be reopened on other
+/// devices while running.
+pub(crate) struct AudioSlot {
+    shared: Arc<Shared>,
+    io: Arc<Mutex<Option<AudioIo>>>,
+    generation: Arc<AtomicU64>,
+    with_output: bool,
+    problem: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+impl AudioSlot {
+    pub fn new(
+        shared: Arc<Shared>,
+        io: Option<AudioIo>,
+        with_output: bool,
+        problem: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Self {
+        Self { shared, io: Arc::new(Mutex::new(io)), generation: Arc::new(AtomicU64::new(0)), with_output, problem }
+    }
+
+    /// Reopens the streams on other devices, in the background.
+    pub fn reopen(&self, devices: DeviceChoice) {
+        let gen_now = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let (shared, io, generation, with_output, problem) =
+            (self.shared.clone(), self.io.clone(), self.generation.clone(), self.with_output, self.problem.clone());
+        let spawned = std::thread::Builder::new().name("chinwag-audio-reopen".into()).spawn(move || {
+            // Close the old streams first: some devices can only be opened once.
+            drop(lock(&io).take());
+            let p = problem.clone();
+            let new = AudioIo::start(shared, devices, with_output, move |m| p(m));
+            match new {
+                Ok(a) if generation.load(Ordering::SeqCst) == gen_now => *lock(&io) = Some(a),
+                Ok(_) => {}
+                Err(e) => problem(format!("Audio unavailable: {e}")),
+            }
+        });
+        if let Err(e) = spawned {
+            (self.problem)(format!("Could not restart audio: {e}"));
+        }
+    }
+}
+
+/// Opens just the microphone to show its level (for the settings screen).
+/// Nothing is sent anywhere.
+pub struct MicTest {
+    shared: Arc<Shared>,
+    slot: AudioSlot,
+    problem: Arc<Mutex<Option<String>>>,
+}
+
+impl MicTest {
+    /// Starts in the background; check `problem()` for errors.
+    pub fn start(device: Option<String>, threshold_db: f32) -> Self {
+        let shared = Arc::new(Shared::new(threshold_db, true, true));
+        let problem: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let pr = problem.clone();
+        let slot = AudioSlot::new(
+            shared.clone(),
+            None,
+            false,
+            Arc::new(move |m: String| {
+                tracing::warn!("mic test: {m}");
+                *lock(&pr) = Some(m);
+            }),
+        );
+        slot.reopen(DeviceChoice { input: device, output: None });
+        Self { shared, slot, problem }
+    }
+
+    /// Switches to another microphone.
+    pub fn set_device(&self, device: Option<String>) {
+        *lock(&self.problem) = None;
+        self.shared.set_level_db(METER_FLOOR_DB);
+        self.slot.reopen(DeviceChoice { input: device, output: None });
+    }
+
+    pub fn set_threshold_db(&self, db: f32) {
+        self.shared.set_threshold_db(db);
+    }
+
+    /// Current level in dBFS (with a slow fall-off, for drawing a meter).
+    pub fn level_db(&self) -> f32 {
+        self.shared.level_db()
+    }
+
+    /// Whether this level would open the voice gate (with hangover).
+    pub fn voice_active(&self) -> bool {
+        self.shared.voice_active.load(Ordering::Relaxed)
+    }
+
+    pub fn problem(&self) -> Option<String> {
+        lock(&self.problem).clone()
+    }
+}
+
 fn build_input(
     dev: &cpal::Device,
     shared: Arc<Shared>,
@@ -179,6 +418,7 @@ fn build_input(
         let mut frames: Vec<[f32; 2]> = Vec::new();
         let mut out: Vec<f32> = Vec::new();
         let mut last_voice: Option<Instant> = None;
+        let mut meter = (METER_FLOOR_DB, Instant::now());
         dev.build_input_stream::<f32, _, _>(
             StreamConfig { channels: channels as u16, sample_rate: rate, buffer_size: BufferSize::Default },
             move |data: &[f32], _| {
@@ -194,6 +434,10 @@ fn build_input(
                 }
                 let active = last_voice.is_some_and(|t| now.duration_since(t) < VAD_HANGOVER);
                 shared.voice_active.store(active, Ordering::Relaxed);
+                // Meter: jump up to peaks, fall back slowly.
+                let fallen = meter.0 - METER_FALL_DB_PER_SEC * now.duration_since(meter.1).as_secs_f32();
+                meter = (db.max(fallen).max(METER_FLOOR_DB), now);
+                shared.set_level_db(meter.0);
 
                 out.clear();
                 match resampler.as_mut() {
@@ -252,6 +496,14 @@ fn build_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Prints this machine's devices; run with `cargo test -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_list_devices() {
+        let (inputs, outputs) = list_devices();
+        println!("inputs: {inputs:#?}\noutputs: {outputs:#?}");
+    }
 
     #[test]
     fn resampler_keeps_length_ratio() {

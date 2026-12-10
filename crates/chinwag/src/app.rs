@@ -1,6 +1,8 @@
 //! Application state and input handling.
 
+use crate::config::{Config, Key};
 use crate::input::LineEditor;
+use crate::settings::{self, SettingsView};
 use crate::ui;
 use anyhow::Result;
 use chinwag_core::model::{GoLiveStream, StreamDelete, StreamServer, VoiceServer, channel_type};
@@ -9,7 +11,7 @@ use chinwag_core::{Client, Event, Id};
 use chinwag_stream::{
     CaptureError, FrameSource, ScreenCapture, StreamEvent, StreamInfo, StreamSession, StreamSettings, TestPattern,
 };
-use chinwag_voice::{ConnectInfo, VoiceEvent, VoiceSession, VoiceSettings};
+use chinwag_voice::{ConnectInfo, DeviceChoice, MicTest, VoiceEvent, VoiceSession, VoiceSettings};
 use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
@@ -21,6 +23,11 @@ use tokio::sync::mpsc;
 const TYPING_EVERY: Duration = Duration::from_secs(8);
 const ACK_DELAY: Duration = Duration::from_millis(800);
 const STATUS_FOR: Duration = Duration::from_secs(6);
+/// Automatic rejoins of a stuck call allowed per `REJOIN_WINDOW`.
+const MAX_REJOINS: usize = 3;
+const REJOIN_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// Pause between leaving and rejoining a stuck call.
+const REJOIN_PAUSE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -55,6 +62,8 @@ pub enum AppMsg {
     Stream(u64, StreamEvent),
     /// The screen-share dialog finished.
     Capture(Result<ScreenCapture, CaptureError>),
+    /// Time to rejoin a stuck call (guild, channel).
+    Rejoin(Id, Id),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +189,11 @@ const SWITCH_LIMIT: usize = 12;
 pub struct App {
     pub client: Client,
     pub switcher: Option<Switcher>,
-    notifications: bool,
+    pub config: Config,
+    /// The settings screen, when open.
+    pub settings: Option<SettingsView>,
+    /// Recent automatic rejoins of stuck calls.
+    rejoins: Vec<Instant>,
     pub persist_token: bool,
     pub focus: Focus,
     /// 0 = Direct Messages, n = guilds[n - 1].
@@ -218,11 +231,13 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(client: Client, persist_token: bool, tx: mpsc::UnboundedSender<AppMsg>) -> Self {
+    pub fn new(client: Client, config: Config, persist_token: bool, tx: mpsc::UnboundedSender<AppMsg>) -> Self {
         Self {
             client,
             switcher: None,
-            notifications: std::env::var("CHINWAG_NOTIFICATIONS").map_or(true, |v| v != "0"),
+            config,
+            settings: None,
+            rejoins: Vec::new(),
             persist_token,
             focus: Focus::Guilds,
             guild_idx: 0,
@@ -282,6 +297,9 @@ impl App {
         mut app_rx: mpsc::UnboundedReceiver<AppMsg>,
     ) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
+        // Redraws the mic level meter while the settings are open.
+        let mut meter_tick = tokio::time::interval(Duration::from_millis(50));
+        meter_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dirty = true;
         while !self.quit {
             if dirty {
@@ -317,8 +335,10 @@ impl App {
                 }
                 Some(m) = app_rx.recv() => { self.on_app_msg(m); dirty = true; }
                 _ = tick.tick() => { dirty |= self.on_tick(); }
+                _ = meter_tick.tick(), if self.settings.is_some() => { dirty = true; }
             }
         }
+        self.settings = None;
         self.stop_stream();
         self.leave_voice();
         self.client.shutdown();
@@ -399,6 +419,7 @@ impl App {
             AppMsg::Voice(seq, ev) => self.on_voice_event(seq, ev),
             AppMsg::Stream(seq, ev) => self.on_stream_event(seq, ev),
             AppMsg::Capture(res) => self.on_capture(res),
+            AppMsg::Rejoin(guild, channel) => self.finish_rejoin(guild, channel),
             AppMsg::History(ch, res) => {
                 self.loading.remove(&ch);
                 match res {
@@ -484,6 +505,9 @@ impl App {
         if self.switcher.is_some() {
             return self.on_switcher_key(k);
         }
+        if self.settings.is_some() {
+            return self.on_settings_key(k);
+        }
         if let Some((ch, id)) = self.confirm_delete.take() {
             if k.code == KeyCode::Char('y') {
                 let c = self.client.clone();
@@ -511,6 +535,7 @@ impl App {
         match k.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char(',') => self.open_settings(),
             KeyCode::Tab => self.cycle_focus(true),
             KeyCode::BackTab => self.cycle_focus(false),
             KeyCode::Char('i') | KeyCode::Char('a') => self.focus = Focus::Input,
@@ -646,12 +671,130 @@ impl App {
         }
     }
 
-    fn drain_notifications(&mut self) {
-        let pending = self.client.store_mut().take_notifications();
-        if !self.notifications {
+    // -------------------------------------------------------- settings
+
+    fn open_settings(&mut self) {
+        let (inputs, outputs) = chinwag_voice::list_devices();
+        self.settings = Some(SettingsView::new(inputs, outputs));
+        self.update_mic_test();
+    }
+
+    fn on_settings_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let big = k.modifiers.contains(KeyModifiers::SHIFT);
+        let Some(view) = self.settings.as_mut() else { return };
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q' | ',') => {
+                self.settings = None;
+                return;
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => view.move_by(-1),
+            KeyCode::Char('p') if ctrl => view.move_by(-1),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => view.move_by(1),
+            KeyCode::Char('n') if ctrl => view.move_by(1),
+            KeyCode::Home | KeyCode::Char('g') => view.selected = 0,
+            KeyCode::End | KeyCode::Char('G') => view.selected = Key::ALL.len() - 1,
+            KeyCode::Left | KeyCode::Char('h') => self.change_setting(if big { -5 } else { -1 }),
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter | KeyCode::Char(' ') => {
+                self.change_setting(if big { 5 } else { 1 })
+            }
+            KeyCode::Char('H') => self.change_setting(-5),
+            KeyCode::Char('L') => self.change_setting(5),
+            _ => {}
+        }
+        self.update_mic_test();
+    }
+
+    fn change_setting(&mut self, step: i32) {
+        let Some(view) = self.settings.as_ref() else { return };
+        let key = view.key();
+        if !settings::adjust(&mut self.config, view, key, step) {
             return;
         }
-        for n in pending {
+        let note = self.apply_setting(key);
+        let saved = self.config.save(key);
+        if let Some(view) = self.settings.as_mut() {
+            view.message = Some(match saved {
+                Err(e) => (e, true),
+                Ok(()) => match (note, self.config.path()) {
+                    (Some(n), _) => (n, false),
+                    (None, Some(p)) => (format!("Saved to {}", display_path(p)), false),
+                    (None, None) => ("Changed for this run".into(), false),
+                },
+            });
+        }
+    }
+
+    /// Puts a changed setting into effect. Returns a note for the user.
+    fn apply_setting(&mut self, key: Key) -> Option<String> {
+        let v = &self.config.settings.voice;
+        let session = self.voice.as_ref().and_then(|c| c.session.as_ref());
+        let test = self.settings.as_ref().and_then(|s| s.mic_test.as_ref());
+        match key {
+            Key::MicThreshold => {
+                if let Some(s) = session {
+                    s.set_threshold_db(v.mic_threshold_db);
+                }
+                if let Some(t) = test {
+                    t.set_threshold_db(v.mic_threshold_db);
+                }
+            }
+            Key::InputDevice | Key::OutputDevice => {
+                if let Some(s) = session {
+                    s.set_devices(self.device_choice());
+                }
+                if key == Key::InputDevice
+                    && let Some(t) = test
+                {
+                    t.set_device(v.input_device.clone());
+                }
+            }
+            Key::StreamQuality if self.stream.is_some() => {
+                return Some("Saved; applies the next time you start a stream".into());
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn device_choice(&self) -> DeviceChoice {
+        let v = &self.config.settings.voice;
+        DeviceChoice { input: v.input_device.clone(), output: v.output_device.clone() }
+    }
+
+    /// Runs a local mic test for the level meter while a microphone setting
+    /// is selected and there's no call (a call has its own meter).
+    fn update_mic_test(&mut self) {
+        let in_call = self.voice.as_ref().is_some_and(|c| c.session.is_some());
+        let v = &self.config.settings.voice;
+        let Some(view) = self.settings.as_mut() else { return };
+        let wanted = !in_call && matches!(view.key(), Key::MicThreshold | Key::InputDevice);
+        match (wanted, view.mic_test.is_some()) {
+            (true, false) => view.mic_test = Some(MicTest::start(v.input_device.clone(), v.mic_threshold_db)),
+            (false, true) => view.mic_test = None,
+            _ => {}
+        }
+    }
+
+    /// Mic level for the settings meter: (dBFS, loud enough, problem, from the call).
+    pub fn mic_meter(&self) -> Option<(f32, bool, Option<String>, bool)> {
+        if let Some(s) = self.voice.as_ref().and_then(|c| c.session.as_ref()) {
+            return Some((s.mic_level_db(), s.mic_active(), None, true));
+        }
+        let t = self.settings.as_ref()?.mic_test.as_ref()?;
+        Some((t.level_db(), t.voice_active(), t.problem(), false))
+    }
+
+    fn drain_notifications(&mut self) {
+        let pending = self.client.store_mut().take_notifications();
+        let cfg = &self.config.settings.notifications;
+        if !cfg.enabled {
+            return;
+        }
+        for mut n in pending {
+            if !cfg.show_text {
+                n.body = "New message".into();
+            }
             // Skip what you're already looking at.
             if self.term_focused && self.open == Some(n.channel) {
                 continue;
@@ -1076,10 +1219,18 @@ impl App {
         if self.voice.as_ref().is_some_and(|c| c.guild == guild && c.channel == channel) {
             return;
         }
+        let fresh = self.voice.is_none();
+        if fresh && self.config.settings.voice.join_muted && !self.voice_deaf {
+            self.voice_muted = true;
+        }
         // Switching channels: drop the old connection first.
         self.voice = Some(VoiceCall::new(guild, channel));
         self.send_voice_state();
-        self.info("Joining voice…");
+        self.info(if self.voice_muted || self.voice_deaf {
+            "Joining voice (muted; press m to talk)…"
+        } else {
+            "Joining voice…"
+        });
     }
 
     pub fn leave_voice(&mut self) {
@@ -1252,10 +1403,7 @@ impl App {
         s.seq = self.voice_seq;
         let seq = s.seq;
         let info = StreamInfo { rtc_server_id: rtc.0, user_id: me.0, session_id, endpoint, token, user_agent };
-        let settings = std::env::var("CHINWAG_STREAM_QUALITY")
-            .ok()
-            .and_then(|q| StreamSettings::from_quality(&q))
-            .unwrap_or_default();
+        let settings = StreamSettings::from_quality(&self.config.settings.stream.quality).unwrap_or_default();
         let Some(source) = s.source.take() else { return };
         let (session, mut rx) = StreamSession::start(info, settings, source);
         s.session = Some(session);
@@ -1290,6 +1438,58 @@ impl App {
                 self.stop_stream();
                 self.error(format!("Stream failed: {e}"));
             }
+        }
+    }
+
+    /// Someone in the call is talking but their audio doesn't arrive.
+    fn on_voice_stall(&mut self, user: Id) {
+        let name = {
+            let st = self.client.store();
+            st.users.get(&user).map(|u| u.global_name.clone().unwrap_or_else(|| u.username.clone()))
+        }
+        .unwrap_or_else(|| "someone".into());
+        if !self.config.settings.voice.auto_rejoin {
+            self.error(format!(
+                "No audio is arriving from {name}; the call may be stuck. Leave (X) and rejoin to fix it."
+            ));
+            return;
+        }
+        if self.stream.is_some() {
+            self.error(format!(
+                "No audio is arriving from {name}. Not rejoining while you stream; leave (X) and rejoin to fix it."
+            ));
+            return;
+        }
+        self.rejoins.retain(|t| t.elapsed() < REJOIN_WINDOW);
+        if self.rejoins.len() >= MAX_REJOINS {
+            self.error(format!("Still no audio from {name} after {MAX_REJOINS} rejoins; giving up for now."));
+            return;
+        }
+        self.rejoins.push(Instant::now());
+        self.rejoin_voice();
+        self.info(format!("No audio was arriving from {name}; rejoining voice…"));
+    }
+
+    /// Leaves the current voice channel and joins it again.
+    fn rejoin_voice(&mut self) {
+        let Some((guild, channel)) = self.voice.as_ref().map(|c| (c.guild, c.channel)) else { return };
+        tracing::info!(%channel, "rejoining voice");
+        // Dropping the old call closes its connection.
+        self.voice = Some(VoiceCall::new(guild, channel));
+        self.client.update_voice_state(Some(guild), None, self.voice_muted || self.voice_deaf, self.voice_deaf);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(REJOIN_PAUSE).await;
+            let _ = tx.send(AppMsg::Rejoin(guild, channel));
+        });
+    }
+
+    fn finish_rejoin(&mut self, guild: Id, channel: Id) {
+        // Only if nothing changed in the meantime (e.g. you pressed X).
+        if self.voice.as_ref().is_some_and(|c| {
+            c.guild == guild && c.channel == channel && c.phase == VoicePhase::Joining && c.server.is_none()
+        }) {
+            self.send_voice_state();
         }
     }
 
@@ -1355,9 +1555,12 @@ impl App {
             token: server.token,
         };
         let settings = VoiceSettings {
+            threshold_db: self.config.settings.voice.mic_threshold_db,
             muted: self.voice_muted || self.voice_deaf,
             deaf: self.voice_deaf,
-            ..VoiceSettings::default()
+            devices: self.device_choice(),
+            // Always detect; `on_voice_stall` decides whether to rejoin.
+            detect_stalls: true,
         };
         let tx = self.tx.clone();
         tokio::spawn(async move {
@@ -1387,6 +1590,8 @@ impl App {
                 session.set_deaf(deaf);
                 call.session = Some(session);
                 call.phase = VoicePhase::Connected;
+                // The call's own meter replaces the settings' mic test.
+                self.update_mic_test();
             }
             Err(e) => {
                 tracing::warn!("voice connect failed: {e}");
@@ -1409,11 +1614,21 @@ impl App {
             }
             VoiceEvent::SelfSpeaking(on) => call.self_speaking = on,
             VoiceEvent::AudioProblem(p) => self.error(p),
+            VoiceEvent::Stalled { user_id } => self.on_voice_stall(Id(user_id)),
             VoiceEvent::Disconnected(reason) => {
                 self.leave_voice();
+                self.update_mic_test();
                 self.error(format!("Voice connection lost ({reason}). Press Enter on the channel to rejoin."));
             }
         }
+    }
+}
+
+/// Shows a path with the home directory as `~`.
+pub fn display_path(p: &std::path::Path) -> String {
+    match dirs::home_dir().and_then(|h| p.strip_prefix(h).ok().map(|r| r.to_path_buf())) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => p.display().to_string(),
     }
 }
 
