@@ -2,8 +2,10 @@
 
 mod app;
 mod auth;
+mod fuzzy;
 mod input;
 mod login;
+mod notify;
 mod render;
 mod ui;
 
@@ -29,6 +31,7 @@ USAGE:
 ENVIRONMENT:
     CHINWAG_TOKEN          use this token instead of the keyring (not saved)
     CHINWAG_BUILD_NUMBER   override the Discord client build number
+    CHINWAG_NOTIFICATIONS  set to 0 to turn off desktop notifications
     RUST_LOG               log filter, e.g. chinwag=debug (default: info)
 
 Logs are written to ~/.local/state/chinwag/chinwag.log.

@@ -116,8 +116,38 @@ impl Entry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchKind {
+    Dm,
+    Text,
+    Voice,
+    Server,
+}
+
+#[derive(Debug, Clone)]
+pub struct SwitchItem {
+    pub kind: SwitchKind,
+    pub id: Id,
+    pub guild: Option<Id>,
+    pub label: String,
+    pub detail: String,
+    pub unread: bool,
+    pub mentions: u32,
+}
+
+/// The Ctrl+K quick switcher.
+pub struct Switcher {
+    pub query: LineEditor,
+    pub selected: usize,
+    pub items: Vec<SwitchItem>,
+}
+
+const SWITCH_LIMIT: usize = 12;
+
 pub struct App {
     pub client: Client,
+    pub switcher: Option<Switcher>,
+    notifications: bool,
     pub persist_token: bool,
     pub focus: Focus,
     /// 0 = Direct Messages, n = guilds[n - 1].
@@ -155,6 +185,8 @@ impl App {
     pub fn new(client: Client, persist_token: bool, tx: mpsc::UnboundedSender<AppMsg>) -> Self {
         Self {
             client,
+            switcher: None,
+            notifications: std::env::var("CHINWAG_NOTIFICATIONS").map_or(true, |v| v != "0"),
             persist_token,
             focus: Focus::Guilds,
             guild_idx: 0,
@@ -236,6 +268,8 @@ impl App {
                             while let Ok(ev) = client_events.try_recv() {
                                 self.on_client(ev);
                             }
+                            self.drain_notifications();
+                            self.refresh_switcher(false);
                         }
                         None => {
                             self.conn = Conn::Failed("the connection task stopped unexpectedly (see the log)".into());
@@ -362,6 +396,12 @@ impl App {
     fn on_terminal(&mut self, ev: TermEvent) {
         match ev {
             TermEvent::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
+            TermEvent::Paste(s) if self.switcher.is_some() => {
+                if let Some(sw) = self.switcher.as_mut() {
+                    sw.query.insert_str(&s.replace('\n', " "));
+                }
+                self.refresh_switcher(true);
+            }
             TermEvent::Paste(s) => {
                 if self.focus != Focus::Input {
                     self.focus = Focus::Input;
@@ -385,9 +425,19 @@ impl App {
             self.quit = true;
             return;
         }
+        if ctrl && k.code == KeyCode::Char('k') {
+            if self.switcher.take().is_none() {
+                self.switcher = Some(Switcher { query: LineEditor::default(), selected: 0, items: Vec::new() });
+                self.refresh_switcher(true);
+            }
+            return;
+        }
         if self.show_help {
             self.show_help = false;
             return;
+        }
+        if self.switcher.is_some() {
+            return self.on_switcher_key(k);
         }
         if let Some((ch, id)) = self.confirm_delete.take() {
             if k.code == KeyCode::Char('y') {
@@ -435,6 +485,131 @@ impl App {
                 Focus::Messages => self.on_messages_key(k),
                 Focus::Input => {}
             },
+        }
+    }
+
+    // -------------------------------------------------------- switcher
+
+    fn on_switcher_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(sw) = self.switcher.as_mut() else { return };
+        let n = sw.items.len();
+        let mut changed = false;
+        match k.code {
+            KeyCode::Esc => {
+                self.switcher = None;
+                return;
+            }
+            KeyCode::Enter => {
+                if let Some(item) = sw.items.get(sw.selected).cloned() {
+                    self.switcher = None;
+                    self.switch_to(item);
+                }
+                return;
+            }
+            KeyCode::Up | KeyCode::BackTab => sw.selected = sw.selected.checked_sub(1).unwrap_or(n.saturating_sub(1)),
+            KeyCode::Char('p') if ctrl => sw.selected = sw.selected.checked_sub(1).unwrap_or(n.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Tab => sw.selected = if sw.selected + 1 >= n { 0 } else { sw.selected + 1 },
+            KeyCode::Char('n') if ctrl => sw.selected = if sw.selected + 1 >= n { 0 } else { sw.selected + 1 },
+            KeyCode::Backspace => {
+                sw.query.backspace();
+                changed = true;
+            }
+            KeyCode::Delete => {
+                sw.query.delete();
+                changed = true;
+            }
+            KeyCode::Left => sw.query.left(),
+            KeyCode::Right => sw.query.right(),
+            KeyCode::Home => sw.query.home(),
+            KeyCode::End => sw.query.end(),
+            KeyCode::Char('u') if ctrl => {
+                sw.query.clear();
+                changed = true;
+            }
+            KeyCode::Char('w') if ctrl => {
+                sw.query.delete_word();
+                changed = true;
+            }
+            KeyCode::Char(c) if !ctrl => {
+                sw.query.insert_char(c);
+                changed = true;
+            }
+            _ => {}
+        }
+        if changed {
+            self.refresh_switcher(true);
+        }
+    }
+
+    /// Recomputes switcher results; `reset` moves the selection to the top.
+    fn refresh_switcher(&mut self, reset: bool) {
+        let Some(query) = self.switcher.as_ref().map(|s| s.query.text().to_string()) else { return };
+        let items = {
+            let st = self.client.store();
+            switch_results(&st, &query)
+        };
+        if let Some(sw) = self.switcher.as_mut() {
+            sw.selected = if reset { 0 } else { sw.selected.min(items.len().saturating_sub(1)) };
+            sw.items = items;
+        }
+    }
+
+    fn switch_to(&mut self, item: SwitchItem) {
+        let guild_idx = match item.guild {
+            None => 0,
+            Some(g) => match self.client.store().guilds.iter().position(|x| x.id == g) {
+                Some(i) => i + 1,
+                None => return,
+            },
+        };
+        if guild_idx != self.guild_idx {
+            self.guild_idx = guild_idx;
+            self.channel_list = ListState::default();
+        }
+        if let Some(g) = item.guild {
+            self.subscribe(g);
+        }
+        let entries = self.entries();
+        match item.kind {
+            SwitchKind::Server => {
+                // Land on the first unread channel, or the first one.
+                self.channel_idx = entries
+                    .iter()
+                    .position(|e| e.selectable() && (e.unread || e.mentions > 0))
+                    .or_else(|| entries.iter().position(|e| e.selectable()))
+                    .unwrap_or(0);
+                self.focus = Focus::Channels;
+            }
+            SwitchKind::Voice => {
+                // Never join voice from the switcher (that would turn the mic
+                // on); just point at the channel so Enter joins deliberately.
+                if let Some(i) = entries.iter().position(|e| e.id == item.id && e.selectable()) {
+                    self.channel_idx = i;
+                }
+                self.focus = Focus::Channels;
+                self.info("Press Enter to join this voice channel");
+            }
+            SwitchKind::Dm | SwitchKind::Text => {
+                if let Some(i) = entries.iter().position(|e| e.id == item.id && e.selectable()) {
+                    self.channel_idx = i;
+                }
+                self.open_channel(item.id);
+            }
+        }
+    }
+
+    fn drain_notifications(&mut self) {
+        let pending = self.client.store_mut().take_notifications();
+        if !self.notifications {
+            return;
+        }
+        for n in pending {
+            // Skip what you're already looking at.
+            if self.term_focused && self.open == Some(n.channel) {
+                continue;
+            }
+            crate::notify::show(n);
         }
     }
 
@@ -1073,4 +1248,150 @@ pub fn entries_for(st: &Store, guild_idx: usize, call: Option<&VoiceCall>) -> Ve
         }
     }
     out
+}
+
+/// Quick switcher results. A leading `@`, `#` or `*` limits the search to
+/// DMs, channels or servers. With no query, unread and recent places come first.
+pub fn switch_results(st: &Store, query: &str) -> Vec<SwitchItem> {
+    let (only, q) = match query.chars().next() {
+        Some('@') => (Some(SwitchKind::Dm), &query[1..]),
+        Some('#') => (Some(SwitchKind::Text), &query[1..]),
+        Some('*') => (Some(SwitchKind::Server), &query[1..]),
+        _ => (None, query),
+    };
+    // (item, recency) pairs
+    let mut cands: Vec<(SwitchItem, Id)> = Vec::new();
+    for id in &st.private_channels {
+        let Some(c) = st.channels.get(id) else { continue };
+        let detail = if c.kind == channel_type::GROUP_DM { "Group DM" } else { "Direct message" };
+        cands.push((
+            SwitchItem {
+                kind: SwitchKind::Dm,
+                id: c.id,
+                guild: None,
+                label: st.channel_name(c),
+                detail: detail.into(),
+                unread: st.mention_count(c.id) > 0 || st.is_unread(c.id),
+                mentions: st.mention_count(c.id),
+            },
+            c.last_message_id.unwrap_or(c.id),
+        ));
+    }
+    for g in st.guilds.iter().filter(|g| !g.unavailable) {
+        let (g_unread, g_mentions) = st.guild_unread(g);
+        cands.push((
+            SwitchItem {
+                kind: SwitchKind::Server,
+                id: g.id,
+                guild: Some(g.id),
+                label: g.name.clone(),
+                detail: "Server".into(),
+                unread: g_unread && !st.is_guild_muted(g.id),
+                mentions: g_mentions,
+            },
+            Id(0),
+        ));
+        for c in st.visible_channels(g) {
+            let kind = match c.kind {
+                channel_type::GUILD_CATEGORY | channel_type::GUILD_FORUM | channel_type::GUILD_MEDIA => continue,
+                channel_type::GUILD_DIRECTORY => continue,
+                _ if c.is_voice() => SwitchKind::Voice,
+                _ => SwitchKind::Text,
+            };
+            let muted = st.is_guild_muted(g.id) || st.is_channel_muted(c.id);
+            cands.push((
+                SwitchItem {
+                    kind,
+                    id: c.id,
+                    guild: Some(g.id),
+                    label: st.channel_name(c),
+                    detail: g.name.clone(),
+                    unread: kind == SwitchKind::Text && !muted && st.is_unread(c.id),
+                    mentions: st.mention_count(c.id),
+                },
+                c.last_message_id.unwrap_or(Id(0)),
+            ));
+        }
+    }
+    cands.retain(|(it, _)| match only {
+        None => true,
+        Some(SwitchKind::Text) => matches!(it.kind, SwitchKind::Text | SwitchKind::Voice),
+        Some(k) => it.kind == k,
+    });
+
+    let q = q.trim();
+    let mut scored: Vec<(i64, Id, SwitchItem)> = if q.is_empty() {
+        cands
+            .into_iter()
+            .filter(|(it, _)| it.kind != SwitchKind::Server || only == Some(SwitchKind::Server))
+            .map(|(it, rec)| {
+                let rank = i64::from(it.mentions > 0) * 2 + i64::from(it.unread);
+                (rank, rec, it)
+            })
+            .collect()
+    } else {
+        cands
+            .into_iter()
+            .filter_map(|(it, rec)| {
+                let s = crate::fuzzy::score(q, &it.label)
+                    .or_else(|| crate::fuzzy::score(q, &format!("{} {}", it.detail, it.label)).map(|s| s - 25))?;
+                Some((s, rec, it))
+            })
+            .collect()
+    };
+    // Ties: text channels and DMs before voice channels before servers.
+    let kind_rank = |k: SwitchKind| match k {
+        SwitchKind::Text | SwitchKind::Dm => 2,
+        SwitchKind::Voice => 1,
+        SwitchKind::Server => 0,
+    };
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(kind_rank(b.2.kind).cmp(&kind_rank(a.2.kind))).then(b.1.cmp(&a.1)));
+    scored.into_iter().take(SWITCH_LIMIT).map(|(_, _, it)| it).collect()
+}
+
+#[cfg(test)]
+mod switcher_tests {
+    use super::*;
+    use chinwag_core::model::Ready;
+
+    const READY: &str = include_str!("../../chinwag-core/tests/fixtures/ready.json");
+
+    fn store() -> Store {
+        let mut st = Store::default();
+        let ready: Ready = serde_json::from_str(READY).unwrap();
+        st.load_ready(ready);
+        st
+    }
+
+    #[test]
+    fn empty_query_puts_mentions_first_and_hides_servers() {
+        let st = store();
+        let r = switch_results(&st, "");
+        // #general has an unread mention in the fixture.
+        assert_eq!(r[0].label, "general");
+        assert_eq!(r[0].mentions, 1);
+        assert!(r.iter().all(|i| i.kind != SwitchKind::Server));
+        assert!(r.iter().all(|i| i.label != "secret"), "hidden channels never show up");
+    }
+
+    #[test]
+    fn fuzzy_search_and_prefix_filters() {
+        let st = store();
+        assert_eq!(switch_results(&st, "rul")[0].label, "rules");
+        assert_eq!(switch_results(&st, "gnrl")[0].label, "general");
+        // A voice channel with the same name never outranks the text channel.
+        let mut st = st;
+        st.channels.get_mut(&Id(3003)).unwrap().name = Some("General".into());
+        let r = switch_results(&st, "gen");
+        assert_eq!((r[0].label.as_str(), r[0].kind), ("general", SwitchKind::Text));
+        assert_eq!(r[1].kind, SwitchKind::Voice);
+        let dms = switch_results(&st, "@");
+        assert!(!dms.is_empty() && dms.iter().all(|i| i.kind == SwitchKind::Dm));
+        let servers = switch_results(&st, "*test");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].kind, SwitchKind::Server);
+        // Matching on the server name too: "test gen" finds #general.
+        assert!(switch_results(&st, "test gen").iter().any(|i| i.label == "general"));
+        assert!(switch_results(&st, "zzzz").is_empty());
+    }
 }

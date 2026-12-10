@@ -1,6 +1,6 @@
 //! Drawing. Reads the store under a short-lived lock and renders the panes.
 
-use crate::app::{App, Compose, Conn, EntryKind, Focus, VoicePhase, entries_for};
+use crate::app::{App, Compose, Conn, EntryKind, Focus, SwitchKind, Switcher, VoicePhase, entries_for};
 use crate::render::{self, Ctx, dim};
 use chinwag_core::Store;
 use chinwag_core::model::Message;
@@ -27,9 +27,105 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_channels(f, app, &st, channels);
     draw_chat(f, app, &st, chat);
     draw_status(f, app, &st, status);
+    if let Some(sw) = &app.switcher {
+        draw_switcher(f, sw, area);
+    }
     if app.show_help {
         draw_help(f, area);
     }
+}
+
+fn draw_switcher(f: &mut Frame, sw: &Switcher, area: Rect) {
+    let w = 76.min(area.width.saturating_sub(2));
+    let h = (sw.items.len().max(1) as u16 + 4).min(area.height);
+    let [rect] = Layout::horizontal([Constraint::Length(w)]).flex(Flex::Center).areas(area);
+    let rect = Rect { y: area.y + (area.height.saturating_sub(h)) / 4, height: h, ..rect };
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(Color::Cyan))
+        .title(" Jump to ")
+        .title_bottom(Line::from(Span::styled(
+            " ↑↓ choose · Enter go · Esc close · @ DMs  # channels  * servers ",
+            dim(),
+        )));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    if inner.height < 2 {
+        return;
+    }
+    let width = inner.width as usize;
+
+    // Query line
+    let query_area = Rect { height: 1, ..inner };
+    let (rows, cursor) = sw.query.layout(width.saturating_sub(2).max(1));
+    let shown = rows.last().cloned().unwrap_or_default();
+    let line = if sw.query.is_empty() {
+        Line::from(vec![
+            Span::styled("> ", Style::new().fg(Color::Cyan)),
+            Span::styled("Type a channel, DM or server name", dim()),
+        ])
+    } else {
+        Line::from(vec![Span::styled("> ", Style::new().fg(Color::Cyan)), Span::raw(shown)])
+    };
+    f.render_widget(Paragraph::new(line), query_area);
+    f.set_cursor_position((inner.x + 2 + cursor.1 as u16, inner.y));
+
+    // Results
+    let list_area = Rect { y: inner.y + 2, height: inner.height.saturating_sub(2), ..inner };
+    if sw.items.is_empty() {
+        f.render_widget(Paragraph::new(Span::styled("  No matches", dim())), list_area);
+        return;
+    }
+    let lines: Vec<Line> = sw
+        .items
+        .iter()
+        .enumerate()
+        .take(list_area.height as usize)
+        .map(|(i, it)| {
+            let icon = match it.kind {
+                SwitchKind::Dm => "@ ",
+                SwitchKind::Text => "# ",
+                SwitchKind::Voice => "🔊 ",
+                SwitchKind::Server => "* ",
+            };
+            let badge = if it.mentions > 0 { format!(" {} ", it.mentions) } else { String::new() };
+            let marker = if it.unread || it.mentions > 0 { "● " } else { "  " };
+            let detail_w = (width / 3).min(it.detail.width() + 2);
+            let label_w = width.saturating_sub(marker.width() + icon.width() + detail_w + badge.width() + 1);
+            let label = truncate(&it.label, label_w);
+            let pad = label_w.saturating_sub(label.width());
+            let label_style = if it.unread || it.mentions > 0 {
+                Style::new().fg(Color::White).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(Color::Gray)
+            };
+            let mut spans = vec![
+                Span::styled(marker, Style::new().fg(Color::White)),
+                Span::styled(icon, dim()),
+                Span::styled(label, label_style),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(truncate(&format!("  {}", it.detail), detail_w), dim()),
+            ];
+            if !badge.is_empty() {
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(
+                    badge,
+                    Style::new().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD),
+                ));
+            }
+            let mut line = Line::from(spans);
+            if i == sw.selected {
+                let used: usize = line.spans.iter().map(|s| s.content.width()).sum();
+                if used < width {
+                    line.spans.push(Span::raw(" ".repeat(width - used)));
+                }
+                line.style = Style::new().bg(SELECTED_BG);
+            }
+            line
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), list_area);
 }
 
 fn pane(title: Line<'static>, focused: bool) -> Block<'static> {
@@ -436,7 +532,7 @@ fn draw_status(f: &mut Frame, app: &App, st: &Store, area: Rect) {
         left.push(Span::styled(format!("  {msg}"), style));
     }
     let hints = match app.focus {
-        Focus::Guilds | Focus::Channels => "j/k move · Enter open · Tab pane · ? help · q quit ",
+        Focus::Guilds | Focus::Channels => "j/k move · Enter open · Ctrl+K jump · ? help · q quit ",
         Focus::Messages => "r reply · e edit · d delete · o open link · Esc back ",
         Focus::Input => "Enter send · Alt+Enter newline · Esc back · Tab pane ",
     };
@@ -450,6 +546,7 @@ fn draw_status(f: &mut Frame, app: &App, st: &Store, area: Rect) {
 
 fn draw_help(f: &mut Frame, area: Rect) {
     let keys: &[(&str, &str)] = &[
+        ("Ctrl+K", "jump to a channel, DM or server"),
         ("Tab / Shift+Tab", "next / previous pane"),
         ("h j k l, arrows", "move; h/l switch panes"),
         ("Enter", "open server / channel, send message"),
@@ -589,6 +686,22 @@ mod tests {
         app.show_help = true;
         let s = screen(&mut app, 90, 30);
         assert!(s.contains("reply to selected message"));
+    }
+
+    #[tokio::test]
+    async fn renders_quick_switcher() {
+        let mut app = app();
+        let mut sw =
+            crate::app::Switcher { query: crate::input::LineEditor::default(), selected: 0, items: Vec::new() };
+        sw.query.set("gen");
+        sw.items = crate::app::switch_results(&app.client.store(), "gen");
+        app.switcher = Some(sw);
+        let s = screen(&mut app, 100, 30);
+        println!("{s}");
+        assert!(s.contains("Jump to"));
+        assert!(s.contains("> gen"));
+        assert!(s.contains("# general"));
+        assert!(s.contains("Test Guild"));
     }
 
     #[tokio::test]

@@ -31,6 +31,12 @@ Alpha. What works:
 - Attachments and embeds as text; `o` opens a message's link or attachment in
   your browser.
 - Automatic reconnect and session resume.
+- **Quick switcher (Ctrl+K):** jump to any channel, DM or server by typing
+  part of its name. Start with `@`, `#` or `*` to search only DMs,
+  channels or servers.
+- **Desktop notifications** for DMs and mentions (respecting your mutes),
+  except for the channel you're looking at. Set `CHINWAG_NOTIFICATIONS=0` to
+  turn them off.
 - **Voice channels (new, alpha):** join with Enter, see who's connected and
   who's talking, mute (`m`), deafen (`D`) and leave (`X`). Audio is
   end-to-end encrypted with Discord's DAVE protocol. You transmit when your
@@ -86,6 +92,7 @@ then not saved anywhere).
 
 | Key | Action |
 | --- | --- |
+| `Ctrl+K` | Quick switcher |
 | `Tab` / `Shift+Tab` | Next / previous pane |
 | `h` `j` `k` `l`, arrows | Move; `h`/`l` switch panes |
 | `Enter` | Open server or channel; send message |

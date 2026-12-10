@@ -53,6 +53,19 @@ pub struct Typer {
     pub until: Instant,
 }
 
+/// A message worth a desktop notification (a DM or a mention).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notification {
+    pub channel: Id,
+    pub guild: Option<Id>,
+    pub title: String,
+    pub body: String,
+}
+
+/// Notifications older than this (e.g. replayed after a resume) are skipped.
+const NOTIFY_MAX_AGE_MS: u64 = 2 * 60 * 1000;
+const MAX_PENDING_NOTIFICATIONS: usize = 50;
+
 /// Parameters for an ack request, see `Store::mark_read`.
 #[derive(Debug, Clone, Copy)]
 pub struct AckRequest {
@@ -80,6 +93,8 @@ pub struct Store {
     pub blocked: HashSet<Id>,
     pub messages: HashMap<Id, ChannelMessages>,
     pub typing: HashMap<Id, Vec<Typer>>,
+    /// Waiting to be shown by the UI; see `take_notifications`.
+    pub notifications: Vec<Notification>,
 }
 
 // Small payload shapes for events that don't map to a model type.
@@ -585,6 +600,7 @@ impl Store {
             let dm_muted = private && self.is_channel_muted(ch);
             let counts = (private && !dm_muted) || self.mentions_me(&m);
             if counts {
+                self.queue_notification(&m);
                 let rs = self.read_state_entry(ch);
                 if rs.last_message_id.is_none() {
                     rs.last_message_id = Some(Id(m.id.0.saturating_sub(1)));
@@ -828,6 +844,91 @@ impl Store {
         let g = self.guild(m.guild_id?)?;
         let roles = &m.member.as_ref()?.roles;
         roles.iter().filter_map(|r| g.roles.get(r)).filter(|r| r.color != 0).max_by_key(|r| r.position).map(|r| r.color)
+    }
+
+    // ------------------------------------------------------ notifications
+
+    pub fn take_notifications(&mut self) -> Vec<Notification> {
+        std::mem::take(&mut self.notifications)
+    }
+
+    fn queue_notification(&mut self, m: &Message) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if now_ms.saturating_sub(m.id.timestamp_ms()) > NOTIFY_MAX_AGE_MS {
+            return;
+        }
+        let author = self.author_name(m);
+        let Some(c) = self.channels.get(&m.channel_id) else { return };
+        let title = match c.guild_id.and_then(|g| self.guild(g)) {
+            Some(g) => format!("{author} in #{} ({})", self.channel_name(c), g.name),
+            None if c.kind == crate::model::channel_type::GROUP_DM => format!("{author} in {}", self.channel_name(c)),
+            None => author,
+        };
+        let mut body = self.plain_content(m);
+        if body.chars().count() > 300 {
+            body = body.chars().take(299).collect::<String>() + "…";
+        }
+        self.notifications.push(Notification { channel: m.channel_id, guild: c.guild_id, title, body });
+        let excess = self.notifications.len().saturating_sub(MAX_PENDING_NOTIFICATIONS);
+        self.notifications.drain(..excess);
+    }
+
+    /// Message text with mentions, channels and custom emoji spelled out.
+    pub fn plain_content(&self, m: &Message) -> String {
+        let mut out = String::new();
+        let mut rest = m.content.as_str();
+        while let Some(start) = rest.find('<') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('>').filter(|e| *e <= 80) else {
+                out.push('<');
+                rest = after;
+                continue;
+            };
+            let inner = &after[..end];
+            let replaced = if let Some(id) = inner.strip_prefix("@&").and_then(|s| s.parse::<Id>().ok()) {
+                let guild = m.guild_id.or_else(|| self.channels.get(&m.channel_id).and_then(|c| c.guild_id));
+                let name = guild.and_then(|g| self.guild(g)).and_then(|g| g.roles.get(&id)).map(|r| r.name.clone());
+                Some(format!("@{}", name.unwrap_or_else(|| "role".into())))
+            } else if let Some(id) = inner.strip_prefix('@').and_then(|s| s.trim_start_matches('!').parse::<Id>().ok())
+            {
+                let name = m
+                    .mentions
+                    .iter()
+                    .find(|u| u.id == id)
+                    .map(|u| u.display_name().to_string())
+                    .or_else(|| self.users.get(&id).map(|u| u.display_name().to_string()));
+                Some(format!("@{}", name.unwrap_or_else(|| "someone".into())))
+            } else if let Some(id) = inner.strip_prefix('#').and_then(|s| s.parse::<Id>().ok()) {
+                Some(format!("#{}", self.channels.get(&id).map_or("channel".into(), |c| self.channel_name(c))))
+            } else if inner.starts_with(':') || inner.starts_with("a:") {
+                inner.trim_start_matches("a:").trim_start_matches(':').split(':').next().map(|n| format!(":{n}:"))
+            } else {
+                None
+            };
+            match replaced {
+                Some(r) => out.push_str(&r),
+                None => {
+                    out.push('<');
+                    out.push_str(inner);
+                    out.push('>');
+                }
+            }
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        if out.trim().is_empty() {
+            if !m.attachments.is_empty() {
+                return "sent an attachment".into();
+            }
+            if !m.sticker_items.is_empty() {
+                return "sent a sticker".into();
+            }
+        }
+        out
     }
 
     // ------------------------------------------------------------- voice
@@ -1156,5 +1257,48 @@ mod voice_tests {
         )
         .unwrap();
         assert_eq!(st.voice_members(Id(1000), Id(3003)).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+
+    const READY: &str = include_str!("../tests/fixtures/ready.json");
+
+    fn msg(id: Id, channel: u64, author: u64, content: &str, mentions: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","channel_id":"{channel}","type":0,"content":"{content}","author":{{"id":"{author}","username":"u{author}","global_name":"User {author}"}},"timestamp":"2026-12-10T12:00:00+00:00","mentions":{mentions}}}"#
+        )
+    }
+
+    #[test]
+    fn queues_dms_and_mentions_only() {
+        let mut st = Store::default();
+        st.load_ready(serde_json::from_str(READY).unwrap());
+        // A fresh DM from Alice.
+        st.apply("MESSAGE_CREATE", &msg(Id::now(), 4000, 101, "hi there", "[]")).unwrap();
+        // A plain guild message: no notification.
+        st.apply("MESSAGE_CREATE", &msg(Id(Id::now().0 + 1), 3001, 101, "no ping", "[]")).unwrap();
+        // A mention in a guild channel, spelled out in the body.
+        let ping = msg(
+            Id(Id::now().0 + 2),
+            3001,
+            101,
+            "hey <@100> see <#3004>",
+            r#"[{"id":"100","username":"tester","global_name":"Tester"}]"#,
+        );
+        st.apply("MESSAGE_CREATE", &ping).unwrap();
+        // Old (replayed) and own messages never notify.
+        st.apply("MESSAGE_CREATE", &msg(Id(5050), 4000, 101, "old", "[]")).unwrap();
+        st.apply("MESSAGE_CREATE", &msg(Id(Id::now().0 + 3), 4000, 100, "mine", "[]")).unwrap();
+
+        let n = st.take_notifications();
+        assert_eq!(n.len(), 2, "{n:?}");
+        assert_eq!(n[0].title, "User 101");
+        assert_eq!(n[0].body, "hi there");
+        assert_eq!(n[1].title, "User 101 in #general (Test Guild)");
+        assert_eq!(n[1].body, "hey @Tester see #rules");
+        assert!(st.take_notifications().is_empty());
     }
 }
