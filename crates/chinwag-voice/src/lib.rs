@@ -105,6 +105,18 @@ pub enum VoiceError {
     Timeout,
 }
 
+/// Plays the sound of a stream you watch through the call's speakers,
+/// mixed with everyone's voices. Cheap to clone; usable from any thread.
+#[derive(Clone)]
+pub struct StreamAudioOut(Arc<Shared>);
+
+impl StreamAudioOut {
+    /// 48 kHz interleaved stereo samples.
+    pub fn push(&self, pcm: &[f32]) {
+        self.0.push_extra(pcm);
+    }
+}
+
 /// A live voice connection. Dropping it leaves the voice server (the caller
 /// still has to tell the main gateway, see `Client::update_voice_state`).
 pub struct VoiceSession {
@@ -200,6 +212,11 @@ impl VoiceSession {
     /// Microphone level (dBFS) that opens the voice gate.
     pub fn set_threshold_db(&self, db: f32) {
         self.shared.set_threshold_db(db);
+    }
+
+    /// Where to send the sound of a stream you watch.
+    pub fn stream_audio_out(&self) -> StreamAudioOut {
+        StreamAudioOut(self.shared.clone())
     }
 
     /// Reopens the microphone and speakers on other devices.

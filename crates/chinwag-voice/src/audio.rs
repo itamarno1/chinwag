@@ -17,6 +17,10 @@ pub(crate) const RATE: u32 = 48_000;
 const MIC_MAX: usize = (RATE as usize * 2 * 60) / 1000;
 /// At most 300 ms of received audio is buffered.
 const PLAY_MAX: usize = (RATE as usize * 2 * 300) / 1000;
+/// Stream sound (from a stream you watch) starts playing once this much
+/// is buffered, which smooths out network jitter.
+const EXTRA_PRIME: usize = (RATE as usize * 2 * 60) / 1000;
+
 /// How long the voice gate stays open after the last loud sample.
 const VAD_HANGOVER: Duration = Duration::from_millis(400);
 /// How fast the level meter falls back after a peak (dB per second).
@@ -27,6 +31,8 @@ pub const METER_FLOOR_DB: f32 = -100.0;
 pub(crate) struct Shared {
     pub mic: Mutex<VecDeque<f32>>,
     pub play: Mutex<VecDeque<f32>>,
+    /// Sound of a stream being watched, mixed in on top of the call.
+    pub extra: Mutex<(VecDeque<f32>, bool)>,
     pub muted: AtomicBool,
     pub deaf: AtomicBool,
     /// True while the mic level is above the threshold (plus hangover).
@@ -46,6 +52,7 @@ impl Shared {
         Self {
             mic: Mutex::new(VecDeque::with_capacity(MIC_MAX * 2)),
             play: Mutex::new(VecDeque::with_capacity(PLAY_MAX * 2)),
+            extra: Mutex::new((VecDeque::with_capacity(PLAY_MAX * 2), false)),
             muted: AtomicBool::new(muted),
             deaf: AtomicBool::new(deaf),
             voice_active: AtomicBool::new(false),
@@ -68,6 +75,33 @@ impl Shared {
 
     fn set_level_db(&self, db: f32) {
         self.level_db.store(db.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Adds stream sound (48 kHz stereo) to be mixed with the call.
+    pub fn push_extra(&self, pcm: &[f32]) {
+        if self.deaf.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut g = lock(&self.extra);
+        g.0.extend(pcm.iter().copied());
+        let excess = g.0.len().saturating_sub(PLAY_MAX);
+        g.0.drain(..excess & !1);
+    }
+
+    /// Takes one stereo frame of stream sound (silence while buffering).
+    fn pop_extra(extra: &mut (VecDeque<f32>, bool)) -> (f32, f32) {
+        let (buf, primed) = extra;
+        if !*primed {
+            if buf.len() < EXTRA_PRIME {
+                return (0.0, 0.0);
+            }
+            *primed = true;
+        }
+        if buf.len() < 2 {
+            *primed = false;
+            return (0.0, 0.0);
+        }
+        (buf.pop_front().unwrap_or(0.0), buf.pop_front().unwrap_or(0.0))
     }
 
     /// Adds received audio (stereo i16) to the playback buffer.
@@ -468,9 +502,11 @@ fn build_output(
         StreamConfig { channels: channels as u16, sample_rate: RATE, buffer_size: BufferSize::Default },
         move |data: &mut [f32], _| {
             let mut play = lock(&shared.play);
+            let mut extra = lock(&shared.extra);
             let deaf = shared.deaf.load(Ordering::Relaxed);
             if deaf {
                 play.clear();
+                extra.0.clear();
             }
             for frame in data.chunks_mut(channels) {
                 let (l, r) = if play.len() >= 2 {
@@ -478,6 +514,8 @@ fn build_output(
                 } else {
                     (0.0, 0.0)
                 };
+                let (el, er) = Shared::pop_extra(&mut extra);
+                let (l, r) = ((l + el).clamp(-1.0, 1.0), (r + er).clamp(-1.0, 1.0));
                 for (i, s) in frame.iter_mut().enumerate() {
                     *s = match i {
                         0 => l,
@@ -517,6 +555,23 @@ mod tests {
         // 1 second of 44.1 kHz becomes about 1 second of 48 kHz.
         assert!((47_990..=48_010).contains(&frames), "{frames}");
         assert!(out.iter().skip(4).all(|s| (s.abs() - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn stream_sound_buffers_before_playing() {
+        let s = Shared::new(-50.0, false, false);
+        s.push_extra(&vec![0.5; EXTRA_PRIME - 2]);
+        let mut g = lock(&s.extra);
+        assert_eq!(Shared::pop_extra(&mut g), (0.0, 0.0), "still buffering");
+        g.0.extend([0.5, 0.5]);
+        assert_eq!(Shared::pop_extra(&mut g), (0.5, 0.5));
+        g.0.clear();
+        assert_eq!(Shared::pop_extra(&mut g), (0.0, 0.0));
+        assert!(!g.1, "an underrun buffers again");
+        drop(g);
+        s.deaf.store(true, Ordering::Relaxed);
+        s.push_extra(&[0.1; 100]);
+        assert!(lock(&s.extra).0.is_empty(), "deafened: no stream sound");
     }
 
     #[test]

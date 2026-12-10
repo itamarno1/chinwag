@@ -12,7 +12,7 @@ use chinwag_stream::{
     AudioApp, AudioCapture, AudioSource, AudioTarget, CaptureError, FrameSource, ScreenCapture, StreamEvent,
     StreamInfo, StreamSession, StreamSettings, StreamViewer, TestPattern, TestTone, WatchEvent,
 };
-use chinwag_voice::{ConnectInfo, DeviceChoice, MicTest, VoiceEvent, VoiceSession, VoiceSettings};
+use chinwag_voice::{ConnectInfo, DeviceChoice, MicTest, StreamAudioOut, VoiceEvent, VoiceSession, VoiceSettings};
 use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
@@ -297,6 +297,8 @@ pub struct App {
     pub stream: Option<GoLive>,
     /// A stream we're watching.
     pub watching: Option<Watching>,
+    /// Where a watched stream's sound goes: the current call's speakers.
+    stream_sound: std::sync::Arc<std::sync::Mutex<Option<StreamAudioOut>>>,
     /// The screen-share dialog is open.
     pub picking_screen: bool,
     /// Choosing the sound to share (before the screen-share dialog).
@@ -346,6 +348,7 @@ impl App {
             voice: None,
             stream: None,
             watching: None,
+            stream_sound: Default::default(),
             picking_screen: false,
             audio_picker: None,
             share_audio: AudioChoice::None,
@@ -1759,7 +1762,13 @@ impl App {
         w.seq = self.voice_seq;
         let seq = w.seq;
         let info = StreamInfo { rtc_server_id: rtc.0, user_id: me.0, session_id, endpoint, token, user_agent };
-        let (viewer, mut rx) = StreamViewer::start(info, w.user.0);
+        let sound = self.stream_sound.clone();
+        let audio: chinwag_stream::watch::AudioOut = Box::new(move |pcm: &[f32]| {
+            if let Some(out) = sound.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                out.push(pcm);
+            }
+        });
+        let (viewer, mut rx) = StreamViewer::start(info, w.user.0, Some(audio));
         let closed = tx.clone();
         let opened =
             crate::video_window::VideoWindow::open(format!("{} · chinwag", w.name), viewer.frames(), move || {
@@ -1955,6 +1964,7 @@ impl App {
             Ok(session) => {
                 session.set_mute(muted);
                 session.set_deaf(deaf);
+                *self.stream_sound.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.stream_audio_out());
                 call.session = Some(session);
                 call.phase = VoicePhase::Connected;
                 // The call's own meter replaces the settings' mic test.

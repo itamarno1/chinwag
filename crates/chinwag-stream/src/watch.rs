@@ -84,9 +84,13 @@ pub enum WatchEvent {
 /// The streamer's SSRCs, from their Video (op 12) state.
 #[derive(Default)]
 struct Ssrcs {
+    audio: AtomicU32,
     video: AtomicU32,
     rtx: AtomicU32,
 }
+
+/// Where the stream's sound goes: 48 kHz interleaved stereo samples.
+pub type AudioOut = Box<dyn Fn(&[f32]) + Send>;
 
 /// Watching a stream. Dropping it disconnects (the caller should also
 /// tell the main gateway with `Client::delete_stream`).
@@ -105,8 +109,13 @@ impl Drop for StreamViewer {
 }
 
 impl StreamViewer {
-    /// `streamer` is the user ID of the person streaming.
-    pub fn start(info: StreamInfo, streamer: u64) -> (StreamViewer, mpsc::UnboundedReceiver<WatchEvent>) {
+    /// `streamer` is the user ID of the person streaming; their sound (if
+    /// they share any) goes to `audio`.
+    pub fn start(
+        info: StreamInfo,
+        streamer: u64,
+        audio: Option<AudioOut>,
+    ) -> (StreamViewer, mpsc::UnboundedReceiver<WatchEvent>) {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -117,7 +126,7 @@ impl StreamViewer {
         let frames = Arc::new(FrameSlot::default());
         let (etx, erx) = mpsc::unbounded_channel();
         let (ctx, crx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run(info, streamer, shared.clone(), frames.clone(), etx, crx));
+        let task = tokio::spawn(run(info, streamer, shared.clone(), frames.clone(), audio, etx, crx));
         (StreamViewer { shared, cmds: ctx, frames, _task: task }, erx)
     }
 
@@ -135,10 +144,11 @@ async fn run(
     streamer: u64,
     shared: Arc<Shared>,
     frames: Arc<FrameSlot>,
+    audio: Option<AudioOut>,
     events: UnboundedSender<WatchEvent>,
     mut cmds: UnboundedReceiver<Command>,
 ) {
-    let result = session(&info, streamer, &shared, &frames, &events, &mut cmds).await;
+    let result = session(&info, streamer, &shared, &frames, audio, &events, &mut cmds).await;
     shared.stop.store(true, Ordering::Relaxed);
     let _ = events.send(match result {
         Ok(()) => WatchEvent::Ended,
@@ -154,9 +164,11 @@ async fn session(
     streamer: u64,
     shared: &Arc<Shared>,
     frames: &Arc<FrameSlot>,
+    audio: Option<AudioOut>,
     events: &UnboundedSender<WatchEvent>,
     cmds: &mut UnboundedReceiver<Command>,
 ) -> Result<(), String> {
+    let mut audio = audio;
     let host = info.endpoint.trim_start_matches("wss://").trim_end_matches('/');
     let mut req = format!("wss://{host}/?v=8").into_client_request().map_err(|e| e.to_string())?;
     req.headers_mut().insert("Origin", HeaderValue::from_static("https://discord.com"));
@@ -269,6 +281,7 @@ async fn session(
                                     let params = Receiver {
                                         socket, transport, own_ssrc: r.audio_ssrc, streamer,
                                         ssrcs: ssrcs.clone(), shared: shared.clone(), frames: frames.clone(), events: events.clone(),
+                                        audio_out: audio.take(),
                                     };
                                     std::thread::Builder::new()
                                         .name("chinwag-watch".into())
@@ -289,7 +302,10 @@ async fn session(
                                 let video = best.and_then(|s| s["ssrc"].as_u64()).or_else(|| d["video_ssrc"].as_u64()).unwrap_or(0) as u32;
                                 let rtx = best.and_then(|s| s["rtx_ssrc"].as_u64()).unwrap_or(0) as u32;
                                 let active = best.is_none_or(|s| s["active"].as_bool().unwrap_or(true)) && video != 0;
-                                tracing::info!(video, rtx, active, "streamer video state");
+                                if let Some(a) = d["audio_ssrc"].as_u64().filter(|a| *a != 0) {
+                                    ssrcs.audio.store(a as u32, Ordering::Relaxed);
+                                }
+                                tracing::info!(video, rtx, active, audio = ?d["audio_ssrc"], "streamer video state");
                                 if video != 0 {
                                     ssrcs.video.store(video, Ordering::Relaxed);
                                     ssrcs.rtx.store(rtx, Ordering::Relaxed);
@@ -397,6 +413,7 @@ struct Receiver {
     shared: Arc<Shared>,
     frames: Arc<FrameSlot>,
     events: UnboundedSender<WatchEvent>,
+    audio_out: Option<AudioOut>,
 }
 
 const KEYFRAME_REQUEST_EVERY: Duration = Duration::from_millis(1000);
@@ -423,6 +440,9 @@ fn receive(mut r: Receiver) {
     };
     let mut asm = Assembler::default();
     let mut buf = vec![0u8; 2048];
+    let mut opus = opus2::Decoder::new(crate::audio::RATE, opus2::Channels::Stereo).ok();
+    let mut pcm = vec![0f32; 5760 * 2];
+    let mut last_audio_seq: Option<u16> = None;
     let mut last_pli: Option<Instant> = None;
     let mut last_report = Instant::now();
     let mut size = (0usize, 0usize);
@@ -478,8 +498,35 @@ fn receive(mut r: Receiver) {
             continue;
         }
         let Some(h) = rtp::parse_rtp(pkt) else { continue };
+        let audio = r.ssrcs.audio.load(Ordering::Relaxed);
+        if audio != 0 && h.ssrc == audio {
+            let (Some(out), Some(dec)) = (r.audio_out.as_ref(), opus.as_mut()) else { continue };
+            let Some(plain) = r.transport.open(pkt, h.clear_len) else { continue };
+            let Some(payload) = rtp::rtp_payload(&h, &plain) else { continue };
+            // Late or duplicate packets are dropped; short gaps are concealed.
+            if let Some(last) = last_audio_seq {
+                let gap = h.seq.wrapping_sub(last);
+                if gap == 0 || gap > 0x8000 {
+                    continue;
+                }
+                for _ in 1..gap.min(4) {
+                    if let Ok(n) = dec.decode_float(&[], &mut pcm, false) {
+                        out(&pcm[..n * 2]);
+                    }
+                }
+            }
+            last_audio_seq = Some(h.seq);
+            let Some(frame) = dave_decrypt(&r.shared, r.streamer, MediaType::AUDIO, payload.to_vec()) else {
+                continue;
+            };
+            match dec.decode_float(&frame, &mut pcm, false) {
+                Ok(n) => out(&pcm[..n * 2]),
+                Err(e) => tracing::debug!("Opus decode error: {e}"),
+            }
+            continue;
+        }
         if video == 0 || (h.ssrc != video && h.ssrc != r.ssrcs.rtx.load(Ordering::Relaxed)) {
-            continue; // audio, or not mapped yet
+            continue; // not mapped yet
         }
         let Some(plain) = r.transport.open(pkt, h.clear_len) else {
             dropped += 1;
@@ -501,7 +548,7 @@ fn receive(mut r: Receiver) {
                 Pop::Lost => r.shared.keyframe.store(true, Ordering::Relaxed),
                 Pop::Frame { payloads, .. } => {
                     let annexb = h264_frame(&payloads);
-                    let Some(frame) = dave_decrypt(&r.shared, r.streamer, annexb) else {
+                    let Some(frame) = dave_decrypt(&r.shared, r.streamer, MediaType::VIDEO, annexb) else {
                         dropped += 1;
                         r.shared.keyframe.store(true, Ordering::Relaxed);
                         continue;
@@ -533,16 +580,16 @@ fn receive(mut r: Receiver) {
 
 /// Removes DAVE end-to-end encryption from a frame. Unencrypted frames
 /// (no DAVE marker) pass through, as during protocol transitions.
-fn dave_decrypt(shared: &Shared, streamer: u64, frame: Vec<u8>) -> Option<Vec<u8>> {
+fn dave_decrypt(shared: &Shared, streamer: u64, kind: MediaType, frame: Vec<u8>) -> Option<Vec<u8>> {
     if !frame.ends_with(&[0xFA, 0xFA]) {
         return Some(frame);
     }
     let mut dave = lock(&shared.dave);
     let session = dave.session.as_mut().filter(|s| s.is_ready())?;
-    match session.decrypt(streamer, MediaType::VIDEO, &frame) {
+    match session.decrypt(streamer, kind, &frame) {
         Ok(f) => Some(f),
         Err(e) => {
-            tracing::debug!("DAVE video decryption failed: {e:?}");
+            tracing::debug!("DAVE {kind:?} decryption failed: {e:?}");
             None
         }
     }
@@ -574,6 +621,9 @@ mod tests {
         let ssrcs = Arc::new(Ssrcs::default());
         ssrcs.video.store(1000, Ordering::Relaxed);
         ssrcs.rtx.store(1001, Ordering::Relaxed);
+        ssrcs.audio.store(999, Ordering::Relaxed);
+        let heard: Arc<Mutex<Vec<f32>>> = Arc::default();
+        let h2 = heard.clone();
         let (etx, mut erx) = mpsc::unbounded_channel();
         let recv = Receiver {
             socket: rx_sock,
@@ -584,8 +634,14 @@ mod tests {
             shared: shared.clone(),
             frames: frames.clone(),
             events: etx,
+            audio_out: Some(Box::new(move |pcm: &[f32]| lock(&h2).extend_from_slice(pcm))),
         };
         let handle = std::thread::spawn(move || receive(recv));
+        let mut opus_enc =
+            opus2::Encoder::new(crate::audio::RATE, opus2::Channels::Stereo, opus2::Application::Audio).unwrap();
+        let mut tone = crate::audio::TestTone::new();
+        let mut tone_pcm = vec![0f32; crate::audio::FRAME_SAMPLES];
+        let mut opus_buf = vec![0u8; 4000];
 
         let mut tx = Transport::new(&key, 100).unwrap();
         let rx_check = Transport::new(&key, 0).unwrap();
@@ -610,6 +666,18 @@ mod tests {
                     continue; // "lost"
                 }
                 let pkt = rtp::video_packet(&mut tx, k == last, seq, ts, 1000, &c);
+                tx_sock.send(&pkt).unwrap();
+            }
+            // 30 ms of video per loop: send a bit over one 20 ms audio frame.
+            for a in 0..2u32 {
+                if a == 1 && i % 2 == 0 {
+                    continue;
+                }
+                use crate::audio::AudioSource;
+                tone.read(&mut tone_pcm);
+                let n = opus_enc.encode_float(&tone_pcm, &mut opus_buf).unwrap();
+                let aseq = (i * 2 + a) as u16;
+                let pkt = rtp::audio_packet(&mut tx, aseq, aseq as u32 * 960, 999, &opus_buf[..n]);
                 tx_sock.send(&pkt).unwrap();
             }
             // Answer feedback: PLI noted, NACK answered with RTX.
@@ -642,5 +710,8 @@ mod tests {
         assert!(got_pli, "asked for a keyframe at the start");
         assert!(sent_held, "the held-back packet was NACKed and resent");
         assert_eq!(erx.try_recv().ok(), Some(WatchEvent::Video { width: 320, height: 180 }));
+        let heard = lock(&heard);
+        assert!(heard.len() > 960 * 2 * 40, "stream sound decoded: {} samples", heard.len());
+        assert!(heard.iter().any(|s| s.abs() > 0.1), "the tone is audible");
     }
 }
