@@ -1,6 +1,6 @@
 //! Drawing. Reads the store under a short-lived lock and renders the panes.
 
-use crate::app::{App, Compose, Conn, EntryKind, Focus, entries_for};
+use crate::app::{App, Compose, Conn, EntryKind, Focus, VoicePhase, entries_for};
 use crate::render::{self, Ctx, dim};
 use chinwag_core::Store;
 use chinwag_core::model::Message;
@@ -116,7 +116,7 @@ fn draw_guilds(f: &mut Frame, app: &mut App, st: &Store, area: Rect) {
 }
 
 fn draw_channels(f: &mut Frame, app: &mut App, st: &Store, area: Rect) {
-    let entries = entries_for(st, app.guild_idx);
+    let entries = entries_for(st, app.guild_idx, app.voice.as_ref());
     let title = if app.guild_idx == 0 {
         "Direct Messages".to_string()
     } else {
@@ -136,8 +136,8 @@ fn draw_channels(f: &mut Frame, app: &mut App, st: &Store, area: Rect) {
     }
     // Keep the selection on a selectable row.
     app.channel_idx = app.channel_idx.min(entries.len() - 1);
-    if entries[app.channel_idx].kind == EntryKind::Category
-        && let Some(i) = (app.channel_idx..entries.len()).find(|&i| entries[i].kind != EntryKind::Category)
+    if !entries[app.channel_idx].selectable()
+        && let Some(i) = (app.channel_idx..entries.len()).find(|&i| entries[i].selectable())
     {
         app.channel_idx = i;
     }
@@ -152,7 +152,30 @@ fn draw_channels(f: &mut Frame, app: &mut App, st: &Store, area: Rect) {
                 )),
                 EntryKind::Text => entry_line("# ", &e.label, e.unread, e.mentions, e.muted, width, open),
                 EntryKind::Forum => entry_line("≡ ", &e.label, false, e.mentions, true, width, open),
-                EntryKind::Voice => entry_line("🔊 ", &e.label, false, e.mentions, e.muted, width, open),
+                EntryKind::Voice => {
+                    let joined = app.voice.as_ref().is_some_and(|v| v.channel == e.id);
+                    entry_line("🔊 ", &e.label, false, e.mentions, e.muted, width, open || joined)
+                }
+                EntryKind::VoiceMember => {
+                    let mut tags = String::new();
+                    if e.deaf {
+                        tags.push_str(" (deafened)");
+                    } else if e.muted {
+                        tags.push_str(" (muted)");
+                    }
+                    let name_w = width.saturating_sub(5 + tags.width());
+                    let style = if e.speaking {
+                        Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(Color::Gray)
+                    };
+                    Line::from(vec![
+                        Span::raw("   "),
+                        Span::styled(if e.speaking { "● " } else { "· " }, if e.speaking { style } else { dim() }),
+                        Span::styled(truncate(&e.label, name_w), style),
+                        Span::styled(tags, dim()),
+                    ])
+                }
                 EntryKind::Dm => entry_line("@ ", &e.label, e.unread, e.mentions, e.muted, width, open),
             };
             ListItem::new(line)
@@ -382,6 +405,27 @@ fn draw_status(f: &mut Frame, app: &App, st: &Store, area: Rect) {
     if let (Conn::Online, Some(me)) = (&app.conn, &st.me) {
         left.push(Span::styled(format!(" as {}", me.username), dim()));
     }
+    if let Some(call) = &app.voice {
+        let name = st.channels.get(&call.channel).map(|c| st.channel_name(c)).unwrap_or_default();
+        let phase = match call.phase {
+            VoicePhase::Joining => "joining…",
+            VoicePhase::Connecting => "connecting…",
+            VoicePhase::Connected => "connected",
+        };
+        let (mic, mic_style) = if app.voice_deaf {
+            ("deafened", Style::new().fg(Color::Red))
+        } else if app.voice_muted {
+            ("muted", Style::new().fg(Color::Yellow))
+        } else if call.self_speaking {
+            ("talking", Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))
+        } else {
+            ("mic on", Style::new().fg(Color::Gray))
+        };
+        left.push(Span::styled("  │ 🔊 ", dim()));
+        left.push(Span::styled(format!("{name} · {phase} · "), Style::new().fg(Color::Cyan)));
+        left.push(Span::styled(mic, mic_style));
+        left.push(Span::styled(" (m/D/X)", dim()));
+    }
     if app.confirm_delete.is_some() {
         left.push(Span::styled(
             "  Delete this message? y / n",
@@ -425,6 +469,11 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("Alt+Enter, Ctrl+J", "new line"),
         ("Up (empty box)", "edit your last message"),
         ("Ctrl+W / Ctrl+U", "delete word / clear"),
+        ("", ""),
+        ("In voice:", ""),
+        ("Enter on 🔊 channel", "join voice (and open its chat)"),
+        ("m / D", "mute / deafen"),
+        ("X", "leave voice"),
         ("", ""),
         ("q, Ctrl+C", "quit"),
     ];

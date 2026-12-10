@@ -27,6 +27,7 @@ struct Inner {
 
 impl Http {
     pub fn new(token: String, props: Arc<ClientProperties>) -> Result<Self, Error> {
+        crate::ensure_crypto_provider();
         let mut h = HeaderMap::new();
         let mut put = |k: &'static str, v: &str| {
             if let Ok(v) = HeaderValue::from_str(v) {

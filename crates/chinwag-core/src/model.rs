@@ -340,6 +340,47 @@ pub struct MessageUpdate {
     pub mentions: Option<Vec<User>>,
 }
 
+/// A user's presence in a voice channel.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VoiceState {
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+    #[serde(default)]
+    pub channel_id: Option<Id>,
+    pub user_id: Id,
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub member: Option<Member>,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub deaf: bool,
+    #[serde(default)]
+    pub mute: bool,
+    #[serde(default)]
+    pub self_deaf: bool,
+    #[serde(default)]
+    pub self_mute: bool,
+    #[serde(default)]
+    pub self_video: bool,
+    #[serde(default)]
+    pub self_stream: bool,
+    #[serde(default)]
+    pub suppress: bool,
+}
+
+/// Where to connect for voice; sent after joining a voice channel.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VoiceServer {
+    pub token: String,
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+    #[serde(default)]
+    pub channel_id: Option<Id>,
+    /// `None` while Discord moves the call to another server.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GuildProperties {
     #[serde(default)]
@@ -369,6 +410,8 @@ pub struct GatewayGuild {
     pub roles: Vec<Role>,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub members: Vec<Member>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub voice_states: Vec<VoiceState>,
     #[serde(default)]
     pub member_count: u64,
 }

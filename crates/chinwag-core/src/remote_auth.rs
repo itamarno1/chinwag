@@ -66,6 +66,7 @@ impl Drop for RemoteAuth {
 
 impl RemoteAuth {
     pub fn start(props: Arc<ClientProperties>) -> (RemoteAuth, mpsc::UnboundedReceiver<RemoteAuthEvent>) {
+        crate::ensure_crypto_provider();
         let (tx, rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             if let Err(e) = run(props, &tx).await {

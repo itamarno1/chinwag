@@ -116,6 +116,7 @@ fn launch_signature() -> String {
 
 /// Reads the current web client build number from the discord.com/app HTML.
 pub async fn fetch_build_number(user_agent: &str) -> Option<u64> {
+    crate::ensure_crypto_provider();
     let client =
         reqwest::Client::builder().user_agent(user_agent).timeout(std::time::Duration::from_secs(10)).build().ok()?;
     let html = client.get("https://discord.com/app").send().await.ok()?.text().await.ok()?;

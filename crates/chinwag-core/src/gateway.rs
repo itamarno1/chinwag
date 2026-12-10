@@ -355,6 +355,12 @@ fn dispatch(ctx: &mut Ctx<'_>, t: &str, d: Option<&RawValue>) -> Option<Outcome>
             *ctx.failures = 0;
             let _ = ctx.events.send(Event::Ready);
         }
+        "VOICE_SERVER_UPDATE" => match serde_json::from_str::<crate::model::VoiceServer>(data) {
+            Ok(vs) => {
+                let _ = ctx.events.send(Event::VoiceServer(vs));
+            }
+            Err(e) => tracing::warn!("failed to parse VOICE_SERVER_UPDATE: {e}"),
+        },
         "RESUMED" => {
             *ctx.failures = 0;
             tracing::info!("session resumed");

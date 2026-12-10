@@ -84,6 +84,15 @@ async fn main() -> Result<()> {
     tracing::info!("chinwag {} starting", env!("CARGO_PKG_VERSION"));
 
     let mut terminal = ratatui::init();
+    // ratatui's hook restores the terminal; only do that for the UI thread.
+    // Panics elsewhere (background tasks) are logged instead of drawn over the UI.
+    let ui_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panic: {info}");
+        if std::thread::current().name() == Some("main") {
+            ui_hook(info);
+        }
+    }));
     let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
     let result = run(&mut terminal).await;
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableFocusChange);

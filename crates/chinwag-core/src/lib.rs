@@ -52,7 +52,19 @@ pub enum Event {
     Fatal(String),
     /// Discord issued a new token; persist it in place of the old one.
     TokenRefreshed(String),
+    /// Voice server assigned (or reassigned) after joining a voice channel.
+    VoiceServer(model::VoiceServer),
     Update(Update),
+}
+
+/// Selects rustls's aws-lc-rs backend. Needed because some dependencies
+/// (songbird's websocket stack) also enable the `ring` backend, and rustls
+/// refuses to guess when both are compiled in.
+pub fn ensure_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
 }
 
 pub(crate) fn lock_write(s: &RwLock<Store>) -> RwLockWriteGuard<'_, Store> {
@@ -112,6 +124,16 @@ impl Client {
                     "channels": {}, "thread_member_lists": [] }),
         );
         let _ = self.cmds.send(Command::Send(json!({ "op": 37, "d": { "subscriptions": subs } })));
+    }
+
+    /// Joins, moves between or (with `channel: None`) leaves voice channels,
+    /// and updates the mute/deafen state others see.
+    pub fn update_voice_state(&self, guild: Option<Id>, channel: Option<Id>, self_mute: bool, self_deaf: bool) {
+        let _ = self.cmds.send(Command::Send(json!({
+            "op": 4,
+            "d": { "guild_id": guild, "channel_id": channel, "self_mute": self_mute,
+                   "self_deaf": self_deaf, "self_video": false }
+        })));
     }
 
     /// Loads the next page of older messages. Returns how many arrived.

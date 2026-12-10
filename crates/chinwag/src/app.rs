@@ -3,9 +3,10 @@
 use crate::input::LineEditor;
 use crate::ui;
 use anyhow::Result;
-use chinwag_core::model::channel_type;
+use chinwag_core::model::{VoiceServer, channel_type};
 use chinwag_core::store::{Store, Update};
 use chinwag_core::{Client, Event, Id};
+use chinwag_voice::{ConnectInfo, VoiceEvent, VoiceSession, VoiceSettings};
 use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
@@ -45,6 +46,45 @@ pub enum Conn {
 pub enum AppMsg {
     Error(String),
     History(Id, Result<usize, String>),
+    /// A voice connection attempt finished (tagged with the attempt number).
+    VoiceReady(u64, Result<VoiceSession, String>),
+    Voice(u64, VoiceEvent),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoicePhase {
+    /// Asked Discord to join; waiting for the voice server.
+    Joining,
+    Connecting,
+    Connected,
+}
+
+pub struct VoiceCall {
+    pub guild: Id,
+    pub channel: Id,
+    pub phase: VoicePhase,
+    pub speaking: HashSet<Id>,
+    pub self_speaking: bool,
+    server: Option<VoiceServer>,
+    session: Option<VoiceSession>,
+    connecting: bool,
+    seq: u64,
+}
+
+impl VoiceCall {
+    fn new(guild: Id, channel: Id) -> Self {
+        Self {
+            guild,
+            channel,
+            phase: VoicePhase::Joining,
+            speaking: HashSet::new(),
+            self_speaking: false,
+            server: None,
+            session: None,
+            connecting: false,
+            seq: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +92,8 @@ pub enum EntryKind {
     Category,
     Text,
     Voice,
+    /// Someone connected to the voice channel above.
+    VoiceMember,
     /// Forum/media/directory channels, which have no message list.
     Forum,
     Dm,
@@ -64,6 +106,14 @@ pub struct Entry {
     pub unread: bool,
     pub mentions: u32,
     pub muted: bool,
+    pub deaf: bool,
+    pub speaking: bool,
+}
+
+impl Entry {
+    pub fn selectable(&self) -> bool {
+        !matches!(self.kind, EntryKind::Category | EntryKind::VoiceMember)
+    }
 }
 
 pub struct App {
@@ -89,6 +139,10 @@ pub struct App {
     pub conn: Conn,
     pub show_help: bool,
     pub term_focused: bool,
+    pub voice: Option<VoiceCall>,
+    pub voice_muted: bool,
+    pub voice_deaf: bool,
+    voice_seq: u64,
     loading: HashSet<Id>,
     subscribed: HashSet<Id>,
     last_typing: Option<(Id, Instant)>,
@@ -120,6 +174,10 @@ impl App {
             conn: Conn::Connecting,
             show_help: false,
             term_focused: true,
+            voice: None,
+            voice_muted: false,
+            voice_deaf: false,
+            voice_seq: 0,
             loading: HashSet::new(),
             subscribed: HashSet::new(),
             last_typing: None,
@@ -171,10 +229,17 @@ impl App {
                     Some(Err(e)) => return Err(e.into()),
                     None => break,
                 },
-                Some(ev) = client_events.recv() => {
-                    self.on_client(ev);
-                    while let Ok(ev) = client_events.try_recv() {
-                        self.on_client(ev);
+                ev = client_events.recv(), if !matches!(self.conn, Conn::Failed(_)) => {
+                    match ev {
+                        Some(ev) => {
+                            self.on_client(ev);
+                            while let Ok(ev) = client_events.try_recv() {
+                                self.on_client(ev);
+                            }
+                        }
+                        None => {
+                            self.conn = Conn::Failed("the connection task stopped unexpectedly (see the log)".into());
+                        }
                     }
                     dirty = true;
                 }
@@ -182,6 +247,7 @@ impl App {
                 _ = tick.tick() => { dirty |= self.on_tick(); }
             }
         }
+        self.leave_voice();
         self.client.shutdown();
         Ok(())
     }
@@ -199,6 +265,11 @@ impl App {
                 self.conn = Conn::Online;
                 self.loading.clear();
                 self.subscribed.clear();
+                // A new gateway session invalidates any voice connection.
+                if let Some((guild, channel)) = self.voice.as_ref().map(|c| (c.guild, c.channel)) {
+                    self.voice = Some(VoiceCall::new(guild, channel));
+                    self.send_voice_state();
+                }
                 if let Some(ch) = self.open {
                     self.request_history(ch);
                     let guild = self.client.store().channels.get(&ch).and_then(|c| c.guild_id);
@@ -232,6 +303,8 @@ impl App {
                     });
                 }
             }
+            Event::VoiceServer(vs) => self.on_voice_server(vs),
+            Event::Update(Update::Voice(g)) => self.on_voice_state(g),
             Event::Update(u) => {
                 let open = self.open;
                 let touches_open = matches!(u, Update::Messages(c) | Update::ReadState(c) if Some(c) == open);
@@ -245,6 +318,8 @@ impl App {
     fn on_app_msg(&mut self, m: AppMsg) {
         match m {
             AppMsg::Error(e) => self.error(e),
+            AppMsg::VoiceReady(seq, res) => self.on_voice_ready(seq, res),
+            AppMsg::Voice(seq, ev) => self.on_voice_event(seq, ev),
             AppMsg::History(ch, res) => {
                 self.loading.remove(&ch);
                 match res {
@@ -344,6 +419,14 @@ impl App {
             KeyCode::Tab => self.cycle_focus(true),
             KeyCode::BackTab => self.cycle_focus(false),
             KeyCode::Char('i') | KeyCode::Char('a') => self.focus = Focus::Input,
+            KeyCode::Char('m') => self.toggle_mute(),
+            KeyCode::Char('D') => self.toggle_deaf(),
+            KeyCode::Char('X') => {
+                if self.voice.is_some() {
+                    self.leave_voice();
+                    self.info("Left voice");
+                }
+            }
             KeyCode::Char('u') if ctrl => self.scroll_by(self.msg_height as isize / 2),
             KeyCode::Char('d') if ctrl => self.scroll_by(-(self.msg_height as isize / 2)),
             _ => match self.focus {
@@ -384,7 +467,7 @@ impl App {
             self.guild_idx = idx;
             self.channel_idx = 0;
             self.channel_list = ListState::default();
-            let first = self.entries().iter().position(|e| e.kind != EntryKind::Category).unwrap_or(0);
+            let first = self.entries().iter().position(|e| e.selectable()).unwrap_or(0);
             self.channel_idx = first;
         }
     }
@@ -392,7 +475,7 @@ impl App {
     fn on_channels_key(&mut self, k: KeyEvent) {
         let entries = self.entries();
         let selectable: Vec<usize> =
-            entries.iter().enumerate().filter(|(_, e)| e.kind != EntryKind::Category).map(|(i, _)| i).collect();
+            entries.iter().enumerate().filter(|(_, e)| e.selectable()).map(|(i, _)| i).collect();
         let pos = selectable.iter().position(|&i| i == self.channel_idx);
         match k.code {
             KeyCode::Char('j') | KeyCode::Down => {
@@ -419,13 +502,17 @@ impl App {
             }
             KeyCode::Char('h') | KeyCode::Left => self.focus = Focus::Guilds,
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
-                if let Some(e) = entries.get(self.channel_idx).filter(|e| e.kind != EntryKind::Category) {
+                if let Some(e) = entries.get(self.channel_idx).filter(|e| e.selectable()) {
                     match e.kind {
                         EntryKind::Forum => {
                             self.info("Forum and media channels aren't supported yet");
                             return;
                         }
-                        EntryKind::Voice => self.info("Voice isn't supported yet; showing the channel's text chat"),
+                        EntryKind::Voice => {
+                            if let Some(g) = self.current_guild_id() {
+                                self.join_voice(g, e.id);
+                            }
+                        }
                         _ => {}
                     }
                     self.open_channel(e.id);
@@ -750,11 +837,186 @@ impl App {
     /// Entries for the channel pane (DM list or the selected guild's channels).
     pub fn entries(&self) -> Vec<Entry> {
         let st = self.client.store();
-        entries_for(&st, self.guild_idx)
+        entries_for(&st, self.guild_idx, self.voice.as_ref())
+    }
+
+    // ------------------------------------------------------------ voice
+
+    /// Tells Discord which voice channel we're in and our mute/deafen state.
+    fn send_voice_state(&self) {
+        if let Some(c) = &self.voice {
+            let muted = self.voice_muted || self.voice_deaf;
+            self.client.update_voice_state(Some(c.guild), Some(c.channel), muted, self.voice_deaf);
+        }
+    }
+
+    fn join_voice(&mut self, guild: Id, channel: Id) {
+        if self.voice.as_ref().is_some_and(|c| c.guild == guild && c.channel == channel) {
+            return;
+        }
+        // Switching channels: drop the old connection first.
+        self.voice = Some(VoiceCall::new(guild, channel));
+        self.send_voice_state();
+        self.info("Joining voice…");
+    }
+
+    pub fn leave_voice(&mut self) {
+        if let Some(call) = self.voice.take() {
+            self.client.update_voice_state(Some(call.guild), None, self.voice_muted, self.voice_deaf);
+        }
+    }
+
+    fn toggle_mute(&mut self) {
+        if self.voice_deaf {
+            // Undeafening also unmutes, as in the official client.
+            self.voice_deaf = false;
+            self.voice_muted = false;
+        } else {
+            self.voice_muted = !self.voice_muted;
+        }
+        self.apply_voice_flags();
+        self.info(if self.voice_muted { "Microphone muted" } else { "Microphone on" });
+    }
+
+    fn toggle_deaf(&mut self) {
+        self.voice_deaf = !self.voice_deaf;
+        self.apply_voice_flags();
+        self.info(if self.voice_deaf { "Deafened" } else { "Undeafened" });
+    }
+
+    fn apply_voice_flags(&self) {
+        if let Some(s) = self.voice.as_ref().and_then(|c| c.session.as_ref()) {
+            s.set_mute(self.voice_muted || self.voice_deaf);
+            s.set_deaf(self.voice_deaf);
+        }
+        self.send_voice_state();
+    }
+
+    fn on_voice_server(&mut self, vs: VoiceServer) {
+        let Some(call) = self.voice.as_mut() else { return };
+        if vs.guild_id != Some(call.guild) {
+            return;
+        }
+        // A new server (or none, while Discord moves the call) replaces the
+        // current connection.
+        call.session = None;
+        call.connecting = false;
+        call.phase = VoicePhase::Joining;
+        call.server = Some(vs);
+        self.voice_try_connect();
+    }
+
+    fn on_voice_state(&mut self, guild: Id) {
+        let Some(call) = self.voice.as_ref() else { return };
+        if call.guild != guild {
+            return;
+        }
+        let mine = self.client.store().my_voice().and_then(|v| v.channel_id);
+        match mine {
+            Some(ch) => {
+                if let Some(call) = self.voice.as_mut() {
+                    call.channel = ch; // a moderator may have moved us
+                }
+                self.voice_try_connect();
+            }
+            None if call.phase != VoicePhase::Joining => {
+                self.voice = None;
+                self.error("You were disconnected from voice");
+            }
+            None => {}
+        }
+    }
+
+    fn voice_try_connect(&mut self) {
+        let (me, session_id, in_voice) = {
+            let st = self.client.store();
+            (st.my_id(), st.session_id.clone(), st.my_voice().and_then(|v| v.channel_id))
+        };
+        let Some(call) = self.voice.as_mut() else { return };
+        if call.session.is_some() || call.connecting {
+            return;
+        }
+        let Some(server) = call.server.clone() else { return };
+        let Some(endpoint) = server.endpoint else { return };
+        let (Some(me), Some(session_id), Some(channel)) = (me, session_id, in_voice) else { return };
+        call.channel = channel;
+        call.connecting = true;
+        call.phase = VoicePhase::Connecting;
+        self.voice_seq += 1;
+        call.seq = self.voice_seq;
+        let seq = call.seq;
+        let info = ConnectInfo {
+            server_id: call.guild.0,
+            channel_id: channel.0,
+            user_id: me.0,
+            session_id,
+            endpoint,
+            token: server.token,
+        };
+        let settings = VoiceSettings {
+            muted: self.voice_muted || self.voice_deaf,
+            deaf: self.voice_deaf,
+            ..VoiceSettings::default()
+        };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            match VoiceSession::connect(info, settings).await {
+                Ok((session, mut rx)) => {
+                    let _ = tx.send(AppMsg::VoiceReady(seq, Ok(session)));
+                    while let Some(ev) = rx.recv().await {
+                        if tx.send(AppMsg::Voice(seq, ev)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::VoiceReady(seq, Err(e.to_string())));
+                }
+            }
+        });
+    }
+
+    fn on_voice_ready(&mut self, seq: u64, res: Result<VoiceSession, String>) {
+        let (muted, deaf) = (self.voice_muted || self.voice_deaf, self.voice_deaf);
+        let Some(call) = self.voice.as_mut().filter(|c| c.seq == seq) else { return };
+        call.connecting = false;
+        match res {
+            Ok(session) => {
+                session.set_mute(muted);
+                session.set_deaf(deaf);
+                call.session = Some(session);
+                call.phase = VoicePhase::Connected;
+            }
+            Err(e) => {
+                tracing::warn!("voice connect failed: {e}");
+                self.leave_voice();
+                self.error(format!("Voice: {e}"));
+            }
+        }
+    }
+
+    fn on_voice_event(&mut self, seq: u64, ev: VoiceEvent) {
+        let Some(call) = self.voice.as_mut().filter(|c| c.seq == seq) else { return };
+        match ev {
+            VoiceEvent::Connected => call.phase = VoicePhase::Connected,
+            VoiceEvent::Speaking { user_id, speaking } => {
+                if speaking {
+                    call.speaking.insert(Id(user_id));
+                } else {
+                    call.speaking.remove(&Id(user_id));
+                }
+            }
+            VoiceEvent::SelfSpeaking(on) => call.self_speaking = on,
+            VoiceEvent::AudioProblem(p) => self.error(p),
+            VoiceEvent::Disconnected(reason) => {
+                self.leave_voice();
+                self.error(format!("Voice connection lost ({reason}). Press Enter on the channel to rejoin."));
+            }
+        }
     }
 }
 
-pub fn entries_for(st: &Store, guild_idx: usize) -> Vec<Entry> {
+pub fn entries_for(st: &Store, guild_idx: usize, call: Option<&VoiceCall>) -> Vec<Entry> {
     if guild_idx == 0 {
         return st
             .private_channels
@@ -767,29 +1029,48 @@ pub fn entries_for(st: &Store, guild_idx: usize) -> Vec<Entry> {
                 unread: st.mention_count(c.id) > 0 || st.is_unread(c.id),
                 mentions: st.mention_count(c.id),
                 muted: st.is_channel_muted(c.id),
+                deaf: false,
+                speaking: false,
             })
             .collect();
     }
     let Some(g) = st.guilds.get(guild_idx - 1) else { return Vec::new() };
-    st.visible_channels(g)
-        .into_iter()
-        .map(|c| {
-            let kind = match c.kind {
-                channel_type::GUILD_CATEGORY => EntryKind::Category,
-                channel_type::GUILD_FORUM | channel_type::GUILD_MEDIA | channel_type::GUILD_DIRECTORY => {
-                    EntryKind::Forum
-                }
-                _ if c.is_voice() => EntryKind::Voice,
-                _ => EntryKind::Text,
-            };
-            Entry {
-                id: c.id,
-                label: st.channel_name(c),
-                kind,
-                unread: kind == EntryKind::Text && st.is_unread(c.id),
-                mentions: st.mention_count(c.id),
-                muted: st.is_channel_muted(c.id),
+    let me = st.my_id();
+    let mut out = Vec::new();
+    for c in st.visible_channels(g) {
+        let kind = match c.kind {
+            channel_type::GUILD_CATEGORY => EntryKind::Category,
+            channel_type::GUILD_FORUM | channel_type::GUILD_MEDIA | channel_type::GUILD_DIRECTORY => EntryKind::Forum,
+            _ if c.is_voice() => EntryKind::Voice,
+            _ => EntryKind::Text,
+        };
+        out.push(Entry {
+            id: c.id,
+            label: st.channel_name(c),
+            kind,
+            unread: kind == EntryKind::Text && st.is_unread(c.id),
+            mentions: st.mention_count(c.id),
+            muted: st.is_channel_muted(c.id),
+            deaf: false,
+            speaking: false,
+        });
+        if kind == EntryKind::Voice {
+            let in_call = call.filter(|v| v.channel == c.id);
+            for vs in st.voice_members(g.id, c.id) {
+                let speaking = in_call
+                    .is_some_and(|v| v.speaking.contains(&vs.user_id) || (Some(vs.user_id) == me && v.self_speaking));
+                out.push(Entry {
+                    id: vs.user_id,
+                    label: st.voice_name(vs),
+                    kind: EntryKind::VoiceMember,
+                    unread: false,
+                    mentions: 0,
+                    muted: vs.self_mute || vs.mute,
+                    deaf: vs.self_deaf || vs.deaf,
+                    speaking,
+                });
             }
-        })
-        .collect()
+        }
+    }
+    out
 }

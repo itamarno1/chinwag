@@ -10,6 +10,7 @@ description = "A lightweight, open-source terminal client for Discord"
 [dependencies]
 anyhow = "1.0.105"
 chinwag-core = { version = "0.1.0", path = "../chinwag-core" }
+chinwag-voice = { version = "0.1.0", path = "../chinwag-voice" }
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 dirs = "7.0.0"

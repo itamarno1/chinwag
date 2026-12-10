@@ -31,8 +31,12 @@ Alpha. What works:
 - Attachments and embeds as text; `o` opens a message's link or attachment in
   your browser.
 - Automatic reconnect and session resume.
+- **Voice channels (new, alpha):** join with Enter, see who's connected and
+  who's talking, mute (`m`), deafen (`D`) and leave (`X`). Audio is
+  end-to-end encrypted with Discord's DAVE protocol. You transmit when your
+  mic picks up speech (voice activity); headphones avoid echo.
 
-Not yet: voice, captcha prompts, threads and forum channels, member list,
+Not yet: DM calls, video and screen share, captcha prompts, threads and forum channels, member list,
 reactions, image previews, desktop notifications, server folders.
 
 ## Install
@@ -41,7 +45,11 @@ Download the latest build from
 [Releases](https://github.com/itamarno1/chinwag/releases), extract it and run
 `./chinwag`.
 
-Or build it yourself (Rust 1.88 or newer):
+chinwag uses the system's `libopus` and ALSA (`libasound`, which PipeWire
+and PulseAudio provide on most desktops).
+
+Or build it yourself (Rust 1.88 or newer, plus the `libopus` and `alsa-lib`
+development packages):
 
 ```sh
 git clone https://github.com/itamarno1/chinwag
@@ -90,6 +98,8 @@ then not saved anywhere).
 | `o` | Open the selected message's link or attachment |
 | `Alt+Enter`, `Ctrl+J` | New line while typing |
 | `Up` in an empty message box | Edit your last message |
+| `Enter` on a 🔊 channel | Join voice |
+| `m` / `D` / `X` | Mute / deafen / leave voice |
 | `?` | Help |
 | `q`, `Ctrl+C` | Quit |
 
@@ -102,12 +112,16 @@ then not saved anywhere).
 
 ## How it works
 
-The workspace has two crates:
+The workspace has three crates:
 
 - `chinwag-core`: the Discord client library, with no UI code. It handles the
   gateway (zlib-stream, heartbeats, identify/resume, reconnects), the REST API,
   and an in-memory store with permission calculation and read states. A future
   GTK front end can reuse it.
+- `chinwag-voice`: voice connections, built on
+  [songbird](https://github.com/serenity-rs/songbird) (voice gateway, UDP,
+  encryption, DAVE via [davey](https://github.com/Snazzah/davey), Opus) with
+  [cpal](https://github.com/RustAudio/cpal) for the microphone and speakers.
 - `chinwag`: the ratatui terminal UI.
 
 To Discord, chinwag looks like the web app in Chrome on Linux: it sends the

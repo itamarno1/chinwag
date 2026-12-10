@@ -19,6 +19,8 @@ pub enum Update {
     Messages(Id),
     Typing(Id),
     ReadState(Id),
+    /// Someone joined, left or changed state in a guild's voice channels.
+    Voice(Id),
     User,
     None,
 }
@@ -63,6 +65,10 @@ pub struct AckRequest {
 #[derive(Debug, Default)]
 pub struct Store {
     pub me: Option<User>,
+    /// This connection's gateway session; voice states with it are ours.
+    pub session_id: Option<String>,
+    /// Voice states per guild, keyed by user.
+    pub voice_states: HashMap<Id, HashMap<Id, VoiceState>>,
     pub users: HashMap<Id, User>,
     pub guilds: Vec<Guild>,
     pub channels: HashMap<Id, Channel>,
@@ -141,6 +147,23 @@ struct PassiveUpdate {
     guild_id: Id,
     #[serde(default, alias = "channels", alias = "channel_unread_updates", deserialize_with = "lenient_vec")]
     updated_channels: Vec<ChannelUnread>,
+    #[serde(default, alias = "voice_states", deserialize_with = "lenient_vec")]
+    updated_voice_states: Vec<VoiceState>,
+    #[serde(default)]
+    removed_voice_states: Vec<Id>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    updated_members: Vec<Member>,
+}
+#[derive(Deserialize)]
+struct SupplementalGuild {
+    id: Id,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    voice_states: Vec<VoiceState>,
+}
+#[derive(Deserialize)]
+struct ReadySupplemental {
+    #[serde(default, deserialize_with = "lenient_vec")]
+    guilds: Vec<SupplementalGuild>,
 }
 #[derive(Deserialize)]
 struct RelationshipEvent {
@@ -184,6 +207,7 @@ impl Store {
         *self = Store::default();
 
         let me = ready.user.id;
+        self.session_id = Some(ready.session_id.clone());
         self.remember_user(&ready.user);
         self.me = Some(ready.user);
         for u in &ready.users {
@@ -217,7 +241,10 @@ impl Store {
         self.blocked = ready.relationships.iter().filter(|r| r.kind == 2).map(|r| r.id).collect();
     }
 
-    fn add_guild(&mut self, g: GatewayGuild, my_roles: Option<Vec<Id>>) {
+    fn add_guild(&mut self, mut g: GatewayGuild, my_roles: Option<Vec<Id>>) {
+        for vs in std::mem::take(&mut g.voice_states) {
+            self.set_voice_state(g.id, vs);
+        }
         let name = g.name();
         let owner_id = g.owner();
         let existing_roles = self.guild(g.id).map(|x| x.my_roles.clone());
@@ -439,7 +466,39 @@ impl Store {
                         c.last_message_id = c.last_message_id.max(u.last_message_id);
                     }
                 }
+                for m in &p.updated_members {
+                    if let Some(u) = &m.user {
+                        self.remember_user(u);
+                    }
+                }
+                for mut vs in p.updated_voice_states {
+                    if vs.member.is_none() {
+                        vs.member = p.updated_members.iter().find(|m| m.id() == Some(vs.user_id)).cloned();
+                    }
+                    self.set_voice_state(p.guild_id, vs);
+                }
+                if let Some(states) = self.voice_states.get_mut(&p.guild_id) {
+                    for u in &p.removed_voice_states {
+                        states.remove(u);
+                    }
+                }
                 Update::Channels(Some(p.guild_id))
+            }
+            "READY_SUPPLEMENTAL" => {
+                let r: ReadySupplemental = serde_json::from_str(data)?;
+                for g in r.guilds {
+                    for vs in g.voice_states {
+                        self.set_voice_state(g.id, vs);
+                    }
+                }
+                Update::Guilds
+            }
+            "VOICE_STATE_UPDATE" => {
+                let vs: VoiceState = serde_json::from_str(data)?;
+                // Private calls aren't supported yet; they have no guild.
+                let Some(gid) = vs.guild_id else { return Ok(Update::None) };
+                self.set_voice_state(gid, vs);
+                Update::Voice(gid)
             }
             "USER_UPDATE" => {
                 let u: User = serde_json::from_str(data)?;
@@ -771,6 +830,47 @@ impl Store {
         roles.iter().filter_map(|r| g.roles.get(r)).filter(|r| r.color != 0).max_by_key(|r| r.position).map(|r| r.color)
     }
 
+    // ------------------------------------------------------------- voice
+
+    fn set_voice_state(&mut self, guild: Id, mut vs: VoiceState) {
+        if let Some(u) = vs.member.as_ref().and_then(|m| m.user.as_ref()) {
+            self.remember_user(u);
+        }
+        vs.guild_id = Some(guild);
+        let states = self.voice_states.entry(guild).or_default();
+        if vs.channel_id.is_some() {
+            states.insert(vs.user_id, vs);
+        } else {
+            states.remove(&vs.user_id);
+        }
+    }
+
+    /// People in a voice channel, sorted by name.
+    pub fn voice_members(&self, guild: Id, channel: Id) -> Vec<&VoiceState> {
+        let mut v: Vec<&VoiceState> = self
+            .voice_states
+            .get(&guild)
+            .map(|m| m.values().filter(|vs| vs.channel_id == Some(channel)).collect())
+            .unwrap_or_default();
+        v.sort_by_key(|vs| self.voice_name(vs).to_lowercase());
+        v
+    }
+
+    pub fn voice_name(&self, vs: &VoiceState) -> String {
+        vs.member
+            .as_ref()
+            .and_then(|m| m.nick.clone())
+            .or_else(|| self.users.get(&vs.user_id).map(|u| u.display_name().to_string()))
+            .unwrap_or_else(|| format!("user {}", vs.user_id))
+    }
+
+    /// This connection's own voice state, if it is in a voice channel.
+    pub fn my_voice(&self) -> Option<&VoiceState> {
+        let me = self.my_id()?;
+        let session = self.session_id.as_deref()?;
+        self.voice_states.values().filter_map(|m| m.get(&me)).find(|vs| vs.session_id == session)
+    }
+
     pub fn prune_typing(&mut self) -> bool {
         let now = Instant::now();
         let mut changed = false;
@@ -998,5 +1098,63 @@ mod tests {
 
         // Unknown events and unknown fields are ignored.
         assert_eq!(st.apply("SOME_NEW_EVENT", r#"{"x":1}"#).unwrap(), Update::None);
+    }
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::*;
+
+    const READY: &str = include_str!("../tests/fixtures/ready.json");
+
+    #[test]
+    fn voice_states_from_all_sources() {
+        let mut st = Store::default();
+        st.load_ready(serde_json::from_str(READY).unwrap());
+        assert_eq!(st.session_id.as_deref(), Some("abc"));
+
+        // Initial voice states arrive in READY_SUPPLEMENTAL.
+        st.apply(
+            "READY_SUPPLEMENTAL",
+            r#"{"guilds":[{"id":"1000","voice_states":[{"user_id":"101","channel_id":"3003","session_id":"x","self_mute":true,"deaf":false,"mute":false,"self_deaf":false,"self_video":false,"suppress":false}]}],"merged_members":[[]]}"#,
+        )
+        .unwrap();
+        let members = st.voice_members(Id(1000), Id(3003));
+        assert_eq!(members.len(), 1);
+        assert_eq!(st.voice_name(members[0]), "Alice");
+        assert!(members[0].self_mute);
+
+        // Someone new joins, with member info for their name.
+        let upd = st
+            .apply(
+                "VOICE_STATE_UPDATE",
+                r#"{"guild_id":"1000","channel_id":"3003","user_id":"102","session_id":"y","member":{"user":{"id":"102","username":"bob"},"nick":"Bobby","roles":[]},"deaf":false,"mute":false,"self_deaf":true,"self_mute":true,"self_video":false,"suppress":false}"#,
+            )
+            .unwrap();
+        assert_eq!(upd, Update::Voice(Id(1000)));
+        let names: Vec<String> = st.voice_members(Id(1000), Id(3003)).iter().map(|v| st.voice_name(v)).collect();
+        assert_eq!(names, vec!["Alice", "Bobby"]);
+
+        // Our own state only counts for this gateway session.
+        st.apply(
+            "VOICE_STATE_UPDATE",
+            r#"{"guild_id":"1000","channel_id":"3003","user_id":"100","session_id":"other-device"}"#,
+        )
+        .unwrap();
+        assert!(st.my_voice().is_none());
+        st.apply("VOICE_STATE_UPDATE", r#"{"guild_id":"1000","channel_id":"3003","user_id":"100","session_id":"abc"}"#)
+            .unwrap();
+        assert_eq!(st.my_voice().and_then(|v| v.channel_id), Some(Id(3003)));
+
+        // Leaving (channel null) removes the state; passive updates too.
+        st.apply("VOICE_STATE_UPDATE", r#"{"guild_id":"1000","channel_id":null,"user_id":"100","session_id":"abc"}"#)
+            .unwrap();
+        assert!(st.my_voice().is_none());
+        st.apply(
+            "PASSIVE_UPDATE_V2",
+            r#"{"guild_id":"1000","updated_channels":[],"updated_voice_states":[],"removed_voice_states":["101"],"updated_members":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(st.voice_members(Id(1000), Id(3003)).len(), 1);
     }
 }
