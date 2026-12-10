@@ -53,8 +53,11 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let (writer, guard) = tracing_appender::non_blocking(appender);
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         // songbird warns about every undecryptable RTCP (statistics) packet,
-        // about once a second during calls; keep its real errors.
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,songbird::driver::tasks::udp_rx=error"));
+        // about once a second during calls, and zbus about harmless portal
+        // property caching; keep their real errors.
+        .unwrap_or_else(|_| {
+            tracing_subscriber::EnvFilter::new("info,songbird::driver::tasks::udp_rx=error,zbus::proxy=error")
+        });
     tracing_subscriber::fmt().with_writer(writer).with_ansi(false).with_env_filter(filter).init();
     Some(guard)
 }

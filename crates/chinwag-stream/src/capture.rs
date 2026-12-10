@@ -5,6 +5,7 @@
 use crate::source::{Frame, FrameSource};
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+use futures_util::StreamExt;
 use pipewire as pw;
 use pw::spa;
 use std::os::fd::OwnedFd;
@@ -25,14 +26,17 @@ pub struct ScreenCapture {
     slot: Arc<Slot>,
     quit: Option<pw::channel::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    // Keeps the portal session open; dropping it ends the screencast.
-    _session: Box<dyn std::any::Any + Send>,
+    /// Tells the portal task to close the session (ending the screencast).
+    close: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Drop for ScreenCapture {
     fn drop(&mut self) {
         if let Some(q) = self.quit.take() {
             let _ = q.send(());
+        }
+        if let Some(c) = self.close.take() {
+            let _ = c.send(());
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -107,7 +111,34 @@ impl ScreenCapture {
             Ok(Ok(Err(e))) => return Err(CaptureError::PipeWire(e)),
             _ => return Err(CaptureError::PipeWire("no picture arrived from the screen share".into())),
         }
-        Ok(ScreenCapture { slot, quit: Some(quit_tx), thread: Some(thread), _session: Box::new((proxy, session)) })
+        // Watch for the desktop ending the share (e.g. GNOME's "stop sharing"
+        // indicator), which closes the portal session without touching the
+        // PipeWire stream. Also close the session when we stop first.
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+        let watch = slot.clone();
+        tokio::spawn(async move {
+            let closed = match session.receive_closed().await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!("can't watch the screen share session: {e}");
+                    let _ = close_rx.await;
+                    let _ = session.close().await;
+                    return;
+                }
+            };
+            let mut closed = std::pin::pin!(closed);
+            tokio::select! {
+                _ = closed.next() => {
+                    tracing::info!("screen share ended by the desktop");
+                    watch.ended.store(true, Ordering::Relaxed);
+                }
+                _ = close_rx => {
+                    let _ = session.close().await;
+                }
+            }
+            drop(proxy);
+        });
+        Ok(ScreenCapture { slot, quit: Some(quit_tx), thread: Some(thread), close: Some(close_tx) })
     }
 }
 
@@ -180,17 +211,20 @@ fn run_pipewire(
     let ml = mainloop.clone();
     let _listener = stream
         .add_local_listener_with_user_data(data)
-        .state_changed(move |_, d, _, new| match new {
-            pw::stream::StreamState::Error(e) => {
-                tracing::warn!("screen capture error: {e}");
-                d.slot.ended.store(true, Ordering::Relaxed);
-                ml.quit();
+        .state_changed(move |_, d, old, new| {
+            tracing::info!(?old, ?new, "screen capture stream state");
+            match new {
+                pw::stream::StreamState::Error(e) => {
+                    tracing::warn!("screen capture error: {e}");
+                    d.slot.ended.store(true, Ordering::Relaxed);
+                    ml.quit();
+                }
+                pw::stream::StreamState::Unconnected => {
+                    d.slot.ended.store(true, Ordering::Relaxed);
+                    ml.quit();
+                }
+                _ => {}
             }
-            pw::stream::StreamState::Unconnected => {
-                d.slot.ended.store(true, Ordering::Relaxed);
-                ml.quit();
-            }
-            _ => {}
         })
         .param_changed(|_, d, id, param| {
             let Some(param) = param else { return };
