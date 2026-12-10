@@ -54,7 +54,7 @@ Download the latest build from
 chinwag uses the system's `libopus` and ALSA (`libasound`, which PipeWire
 and PulseAudio provide on most desktops).
 
-Or build it yourself (Rust 1.88 or newer, plus the `libopus` and `alsa-lib`
+Or build it yourself (Rust 1.89 or newer, plus the `libopus` and `alsa-lib`
 development packages):
 
 ```sh

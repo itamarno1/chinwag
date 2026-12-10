@@ -88,6 +88,9 @@ async fn main() -> Result<()> {
     let _guard = init_logging();
     tracing::info!("chinwag {} starting", env!("CARGO_PKG_VERSION"));
 
+    // C libraries (OpenH264, ALSA) sometimes print to stderr, which would
+    // scribble over the UI. Send it to the log file instead while the UI runs.
+    redirect_stderr_to_log();
     let mut terminal = ratatui::init();
     // ratatui's hook restores the terminal; only do that for the UI thread.
     // Panics elsewhere (background tasks) are logged instead of drawn over the UI.
@@ -95,6 +98,7 @@ async fn main() -> Result<()> {
     std::panic::set_hook(Box::new(move |info| {
         tracing::error!("panic: {info}");
         if std::thread::current().name() == Some("main") {
+            restore_stderr();
             ui_hook(info);
         }
     }));
@@ -102,10 +106,40 @@ async fn main() -> Result<()> {
     let result = run(&mut terminal).await;
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
+    restore_stderr();
     if let Err(e) = &result {
         tracing::error!("{e:#}");
     }
     result
+}
+
+/// The terminal's original stderr, saved while it points at the log file.
+static SAVED_STDERR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn redirect_stderr_to_log() {
+    use std::os::fd::AsRawFd;
+    let path = log_dir().join("chinwag.log");
+    if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        // SAFETY: dup/dup2 on valid descriptors; the log stays open via fd 2.
+        unsafe {
+            let saved = libc::dup(2);
+            if saved >= 0 && libc::dup2(file.as_raw_fd(), 2) >= 0 {
+                SAVED_STDERR.store(saved, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// Points stderr back at the terminal (before printing errors to the user).
+fn restore_stderr() {
+    let saved = SAVED_STDERR.swap(-1, std::sync::atomic::Ordering::SeqCst);
+    if saved >= 0 {
+        // SAFETY: `saved` is a descriptor we duplicated earlier.
+        unsafe {
+            libc::dup2(saved, 2);
+            libc::close(saved);
+        }
+    }
 }
 
 async fn run(terminal: &mut ratatui::DefaultTerminal) -> Result<()> {

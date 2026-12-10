@@ -381,6 +381,40 @@ pub struct VoiceServer {
     pub endpoint: Option<String>,
 }
 
+/// A Go Live stream (STREAM_CREATE / STREAM_UPDATE).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GoLiveStream {
+    pub stream_key: String,
+    /// Only in STREAM_CREATE; identifies the stream's RTC server.
+    #[serde(default)]
+    pub rtc_server_id: Option<Id>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub viewer_ids: Vec<Id>,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+/// Where to connect for a stream (STREAM_SERVER_UPDATE).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StreamServer {
+    pub stream_key: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    pub token: String,
+}
+
+/// A stream ended or couldn't start (STREAM_DELETE).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StreamDelete {
+    pub stream_key: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub unavailable: bool,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GuildProperties {
     #[serde(default)]

@@ -54,6 +54,10 @@ pub enum Event {
     TokenRefreshed(String),
     /// Voice server assigned (or reassigned) after joining a voice channel.
     VoiceServer(model::VoiceServer),
+    /// A Go Live stream was created or updated (viewers, paused).
+    Stream(model::GoLiveStream),
+    StreamServer(model::StreamServer),
+    StreamDelete(model::StreamDelete),
     Update(Update),
 }
 
@@ -134,6 +138,29 @@ impl Client {
             "d": { "guild_id": guild, "channel_id": channel, "self_mute": self_mute,
                    "self_deaf": self_deaf, "self_video": false }
         })));
+    }
+
+    /// The key Discord uses for a guild Go Live stream.
+    pub fn stream_key(guild: Id, channel: Id, user: Id) -> String {
+        format!("guild:{guild}:{channel}:{user}")
+    }
+
+    /// Starts Go Live in the voice channel we're in. Discord answers with
+    /// `Event::Stream` and `Event::StreamServer`.
+    pub fn create_stream(&self, guild: Id, channel: Id, key: &str) {
+        let _ = self.cmds.send(Command::Send(json!({
+            "op": 18,
+            "d": { "type": "guild", "guild_id": guild, "channel_id": channel, "preferred_region": null }
+        })));
+        self.set_stream_paused(key, false);
+    }
+
+    pub fn set_stream_paused(&self, key: &str, paused: bool) {
+        let _ = self.cmds.send(Command::Send(json!({ "op": 22, "d": { "stream_key": key, "paused": paused } })));
+    }
+
+    pub fn delete_stream(&self, key: &str) {
+        let _ = self.cmds.send(Command::Send(json!({ "op": 19, "d": { "stream_key": key } })));
     }
 
     /// Loads the next page of older messages. Returns how many arrived.

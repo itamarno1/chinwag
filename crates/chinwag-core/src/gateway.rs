@@ -361,6 +361,24 @@ fn dispatch(ctx: &mut Ctx<'_>, t: &str, d: Option<&RawValue>) -> Option<Outcome>
             }
             Err(e) => tracing::warn!("failed to parse VOICE_SERVER_UPDATE: {e}"),
         },
+        "STREAM_CREATE" | "STREAM_UPDATE" => match serde_json::from_str::<crate::model::GoLiveStream>(data) {
+            Ok(s) => {
+                let _ = ctx.events.send(Event::Stream(s));
+            }
+            Err(e) => tracing::warn!("failed to parse {t}: {e}"),
+        },
+        "STREAM_SERVER_UPDATE" => match serde_json::from_str::<crate::model::StreamServer>(data) {
+            Ok(s) => {
+                let _ = ctx.events.send(Event::StreamServer(s));
+            }
+            Err(e) => tracing::warn!("failed to parse STREAM_SERVER_UPDATE: {e}"),
+        },
+        "STREAM_DELETE" => match serde_json::from_str::<crate::model::StreamDelete>(data) {
+            Ok(s) => {
+                let _ = ctx.events.send(Event::StreamDelete(s));
+            }
+            Err(e) => tracing::warn!("failed to parse STREAM_DELETE: {e}"),
+        },
         "RESUMED" => {
             *ctx.failures = 0;
             tracing::info!("session resumed");

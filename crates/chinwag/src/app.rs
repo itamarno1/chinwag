@@ -3,9 +3,10 @@
 use crate::input::LineEditor;
 use crate::ui;
 use anyhow::Result;
-use chinwag_core::model::{VoiceServer, channel_type};
+use chinwag_core::model::{GoLiveStream, StreamDelete, StreamServer, VoiceServer, channel_type};
 use chinwag_core::store::{Store, Update};
 use chinwag_core::{Client, Event, Id};
+use chinwag_stream::{StreamEvent, StreamInfo, StreamSession, StreamSettings, TestPattern};
 use chinwag_voice::{ConnectInfo, VoiceEvent, VoiceSession, VoiceSettings};
 use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
@@ -49,6 +50,27 @@ pub enum AppMsg {
     /// A voice connection attempt finished (tagged with the attempt number).
     VoiceReady(u64, Result<VoiceSession, String>),
     Voice(u64, VoiceEvent),
+    Stream(u64, StreamEvent),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamPhase {
+    /// Asked Discord to create the stream.
+    Requested,
+    /// Connected to the stream server; waiting for E2EE before sending.
+    Starting,
+    Live,
+}
+
+/// Our Go Live stream.
+pub struct GoLive {
+    pub key: String,
+    pub phase: StreamPhase,
+    pub viewers: usize,
+    rtc_server_id: Option<Id>,
+    server: Option<(String, String)>,
+    session: Option<StreamSession>,
+    seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +130,8 @@ pub struct Entry {
     pub muted: bool,
     pub deaf: bool,
     pub speaking: bool,
+    /// Streaming with Go Live.
+    pub live: bool,
 }
 
 impl Entry {
@@ -170,6 +194,7 @@ pub struct App {
     pub show_help: bool,
     pub term_focused: bool,
     pub voice: Option<VoiceCall>,
+    pub stream: Option<GoLive>,
     pub voice_muted: bool,
     pub voice_deaf: bool,
     voice_seq: u64,
@@ -207,6 +232,7 @@ impl App {
             show_help: false,
             term_focused: true,
             voice: None,
+            stream: None,
             voice_muted: false,
             voice_deaf: false,
             voice_seq: 0,
@@ -281,6 +307,7 @@ impl App {
                 _ = tick.tick() => { dirty |= self.on_tick(); }
             }
         }
+        self.stop_stream();
         self.leave_voice();
         self.client.shutdown();
         Ok(())
@@ -299,7 +326,8 @@ impl App {
                 self.conn = Conn::Online;
                 self.loading.clear();
                 self.subscribed.clear();
-                // A new gateway session invalidates any voice connection.
+                // A new gateway session invalidates voice and stream connections.
+                self.stream = None;
                 if let Some((guild, channel)) = self.voice.as_ref().map(|c| (c.guild, c.channel)) {
                     self.voice = Some(VoiceCall::new(guild, channel));
                     self.send_voice_state();
@@ -338,6 +366,9 @@ impl App {
                 }
             }
             Event::VoiceServer(vs) => self.on_voice_server(vs),
+            Event::Stream(st) => self.on_stream(st),
+            Event::StreamServer(ss) => self.on_stream_server(ss),
+            Event::StreamDelete(sd) => self.on_stream_delete(sd),
             Event::Update(Update::Voice(g)) => self.on_voice_state(g),
             Event::Update(u) => {
                 let open = self.open;
@@ -354,6 +385,7 @@ impl App {
             AppMsg::Error(e) => self.error(e),
             AppMsg::VoiceReady(seq, res) => self.on_voice_ready(seq, res),
             AppMsg::Voice(seq, ev) => self.on_voice_event(seq, ev),
+            AppMsg::Stream(seq, ev) => self.on_stream_event(seq, ev),
             AppMsg::History(ch, res) => {
                 self.loading.remove(&ch);
                 match res {
@@ -471,6 +503,7 @@ impl App {
             KeyCode::Char('i') | KeyCode::Char('a') => self.focus = Focus::Input,
             KeyCode::Char('m') => self.toggle_mute(),
             KeyCode::Char('D') => self.toggle_deaf(),
+            KeyCode::Char('S') => self.toggle_stream(),
             KeyCode::Char('X') => {
                 if self.voice.is_some() {
                     self.leave_voice();
@@ -1036,6 +1069,7 @@ impl App {
     }
 
     pub fn leave_voice(&mut self) {
+        self.stop_stream();
         if let Some(call) = self.voice.take() {
             self.client.update_voice_state(Some(call.guild), None, self.voice_muted, self.voice_deaf);
         }
@@ -1065,6 +1099,124 @@ impl App {
             s.set_deaf(self.voice_deaf);
         }
         self.send_voice_state();
+    }
+
+    // ----------------------------------------------------------- Go Live
+
+    fn toggle_stream(&mut self) {
+        if self.stream.is_some() {
+            self.stop_stream();
+            self.info("Stopped streaming");
+            return;
+        }
+        let Some(call) = self.voice.as_ref().filter(|c| c.phase == VoicePhase::Connected) else {
+            self.error("Join a voice channel first (and wait until it says connected)");
+            return;
+        };
+        let Some(me) = self.client.store().my_id() else { return };
+        let (guild, channel) = (call.guild, call.channel);
+        let key = Client::stream_key(guild, channel, me);
+        self.client.create_stream(guild, channel, &key);
+        self.stream = Some(GoLive {
+            key,
+            phase: StreamPhase::Requested,
+            viewers: 0,
+            rtc_server_id: None,
+            server: None,
+            session: None,
+            seq: 0,
+        });
+        self.info("Starting stream (test pattern)…");
+    }
+
+    pub fn stop_stream(&mut self) {
+        if let Some(s) = self.stream.take() {
+            self.client.delete_stream(&s.key);
+            if let Some(session) = &s.session {
+                session.stop();
+            }
+        }
+    }
+
+    fn on_stream(&mut self, st: GoLiveStream) {
+        let Some(s) = self.stream.as_mut().filter(|s| s.key == st.stream_key) else { return };
+        if st.rtc_server_id.is_some() {
+            s.rtc_server_id = st.rtc_server_id;
+        }
+        s.viewers = st.viewer_ids.len();
+        self.stream_try_start();
+    }
+
+    fn on_stream_server(&mut self, ss: StreamServer) {
+        let Some(s) = self.stream.as_mut().filter(|s| s.key == ss.stream_key) else { return };
+        // A new (or no) server replaces the current connection.
+        s.session = None;
+        s.phase = StreamPhase::Requested;
+        s.server = ss.endpoint.map(|e| (e, ss.token));
+        self.stream_try_start();
+    }
+
+    fn on_stream_delete(&mut self, sd: StreamDelete) {
+        if self.stream.as_ref().is_none_or(|s| s.key != sd.stream_key) {
+            return;
+        }
+        self.stream = None;
+        match sd.reason.as_deref() {
+            Some("user_requested") | None => {}
+            Some(reason) => self.error(format!("Stream ended: {}", reason.replace('_', " "))),
+        }
+    }
+
+    fn stream_try_start(&mut self) {
+        let (me, session_id) = {
+            let st = self.client.store();
+            (st.my_id(), st.session_id.clone())
+        };
+        let user_agent = self.client.http().props().user_agent.clone();
+        let Some(s) = self.stream.as_mut() else { return };
+        if s.session.is_some() {
+            return;
+        }
+        let (Some(rtc), Some((endpoint, token)), Some(me), Some(session_id)) =
+            (s.rtc_server_id, s.server.clone(), me, session_id)
+        else {
+            return;
+        };
+        self.voice_seq += 1;
+        s.seq = self.voice_seq;
+        let seq = s.seq;
+        let info = StreamInfo { rtc_server_id: rtc.0, user_id: me.0, session_id, endpoint, token, user_agent };
+        let settings = StreamSettings::default();
+        let source = Box::new(TestPattern::new(settings.max_width, settings.max_height));
+        let (session, mut rx) = StreamSession::start(info, settings, source);
+        s.session = Some(session);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if tx.send(AppMsg::Stream(seq, ev)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn on_stream_event(&mut self, seq: u64, ev: StreamEvent) {
+        let Some(s) = self.stream.as_mut().filter(|s| s.seq == seq) else { return };
+        match ev {
+            StreamEvent::Connected { width, height } => {
+                s.phase = StreamPhase::Starting;
+                tracing::info!(width, height, "stream connected");
+            }
+            StreamEvent::Live => {
+                s.phase = StreamPhase::Live;
+                self.info("You're live (test pattern)");
+            }
+            StreamEvent::Ended => {}
+            StreamEvent::Failed(e) => {
+                self.stop_stream();
+                self.error(format!("Stream failed: {e}"));
+            }
+        }
     }
 
     fn on_voice_server(&mut self, vs: VoiceServer) {
@@ -1206,6 +1358,7 @@ pub fn entries_for(st: &Store, guild_idx: usize, call: Option<&VoiceCall>) -> Ve
                 muted: st.is_channel_muted(c.id),
                 deaf: false,
                 speaking: false,
+                live: false,
             })
             .collect();
     }
@@ -1228,6 +1381,7 @@ pub fn entries_for(st: &Store, guild_idx: usize, call: Option<&VoiceCall>) -> Ve
             muted: st.is_channel_muted(c.id),
             deaf: false,
             speaking: false,
+            live: false,
         });
         if kind == EntryKind::Voice {
             let in_call = call.filter(|v| v.channel == c.id);
@@ -1243,6 +1397,7 @@ pub fn entries_for(st: &Store, guild_idx: usize, call: Option<&VoiceCall>) -> Ve
                     muted: vs.self_mute || vs.mute,
                     deaf: vs.self_deaf || vs.deaf,
                     speaking,
+                    live: vs.self_stream,
                 });
             }
         }

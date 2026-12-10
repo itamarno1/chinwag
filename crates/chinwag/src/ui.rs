@@ -1,6 +1,6 @@
 //! Drawing. Reads the store under a short-lived lock and renders the panes.
 
-use crate::app::{App, Compose, Conn, EntryKind, Focus, SwitchKind, Switcher, VoicePhase, entries_for};
+use crate::app::{App, Compose, Conn, EntryKind, Focus, StreamPhase, SwitchKind, Switcher, VoicePhase, entries_for};
 use crate::render::{self, Ctx, dim};
 use chinwag_core::Store;
 use chinwag_core::model::Message;
@@ -254,6 +254,9 @@ fn draw_channels(f: &mut Frame, app: &mut App, st: &Store, area: Rect) {
                 }
                 EntryKind::VoiceMember => {
                     let mut tags = String::new();
+                    if e.live {
+                        tags.push_str(" LIVE");
+                    }
                     if e.deaf {
                         tags.push_str(" (deafened)");
                     } else if e.muted {
@@ -522,6 +525,20 @@ fn draw_status(f: &mut Frame, app: &App, st: &Store, area: Rect) {
         left.push(Span::styled(mic, mic_style));
         left.push(Span::styled(" (m/D/X)", dim()));
     }
+    if let Some(s) = &app.stream {
+        let (text, style) = match s.phase {
+            StreamPhase::Requested => ("  │ starting stream…".to_string(), Style::new().fg(Color::Yellow)),
+            // With E2EE, video only flows once someone joins the encryption group.
+            StreamPhase::Starting => {
+                ("  │ 🔴 LIVE · waiting for viewers (S to stop)".to_string(), Style::new().fg(Color::Red))
+            }
+            StreamPhase::Live => (
+                format!("  │ 🔴 LIVE · {} watching (S to stop)", s.viewers),
+                Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+        };
+        left.push(Span::styled(text, style));
+    }
     if app.confirm_delete.is_some() {
         left.push(Span::styled(
             "  Delete this message? y / n",
@@ -571,6 +588,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("Enter on 🔊 channel", "join voice (and open its chat)"),
         ("m / D", "mute / deafen"),
         ("X", "leave voice"),
+        ("S", "start / stop streaming (Go Live)"),
         ("", ""),
         ("q, Ctrl+C", "quit"),
     ];
