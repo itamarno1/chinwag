@@ -47,7 +47,9 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let appender = tracing_appender::rolling::never(&dir, "chinwag.log");
     let (writer, guard) = tracing_appender::non_blocking(appender);
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        // songbird warns about every undecryptable RTCP (statistics) packet,
+        // about once a second during calls; keep its real errors.
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,songbird::driver::tasks::udp_rx=error"));
     tracing_subscriber::fmt().with_writer(writer).with_ansi(false).with_env_filter(filter).init();
     Some(guard)
 }
