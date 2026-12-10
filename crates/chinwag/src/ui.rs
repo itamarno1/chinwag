@@ -20,6 +20,7 @@ const SELECTED_BG: Color = Color::Rgb(45, 45, 68);
 const MENTION_BG: Color = Color::Rgb(58, 48, 22);
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    app.kitty_area = None;
     let client = app.client.clone();
     let st = client.store();
     let area = f.area();
@@ -530,6 +531,8 @@ fn draw_chat(f: &mut Frame, app: &mut App, st: &Store, area: Rect) {
         Layout::vertical([Constraint::Min(3), Constraint::Length(1), Constraint::Length(shown_rows as u16 + 2)])
             .areas(area);
 
+    let msgs_area = draw_inline_video(f, app, msgs_area);
+
     // ---- messages
     let mut title = vec![Span::styled(
         if open.is_some() { format!(" {prefix}{name} ") } else { " chinwag ".into() },
@@ -621,6 +624,53 @@ fn draw_chat(f: &mut Frame, app: &mut App, st: &Store, area: Rect) {
         let first = cursor.0.saturating_sub(max_rows - 1);
         f.set_cursor_position((inner.x + cursor.1 as u16, inner.y + (cursor.0 - first) as u16));
     }
+}
+
+/// The stream being watched, above the messages. Returns the space left.
+fn draw_inline_video(f: &mut Frame, app: &mut App, area: Rect) -> Rect {
+    let Some(w) = app.watching.as_ref().filter(|w| w.inline) else { return area };
+    if area.height < 8 || area.width < 12 {
+        return area;
+    }
+    let frame = app.watch_frames().and_then(|s| s.latest());
+    let cols = area.width - 2;
+    let wanted = match &frame {
+        Some(fr) => crate::graphics::rows_for(cols, fr.width, fr.height),
+        None => 3,
+    };
+    let rows = wanted.clamp(3, (area.height * 3 / 5).max(3));
+    let [video, rest] = Layout::vertical([Constraint::Length(rows + 2), Constraint::Min(3)]).areas(area);
+    let title = match w.size {
+        Some((vw, vh)) => format!(" ▶ {} · {vw}×{vh} · V hide · W stop ", w.name),
+        None => format!(" ▶ {} · V hide · W stop ", w.name),
+    };
+    let block = pane(Line::from(Span::styled(title, Style::new().fg(Color::Magenta))), false);
+    let inner = block.inner(video);
+    f.render_widget(block, video);
+    let popup_open = app.show_help || app.switcher.is_some() || app.settings.is_some() || app.audio_picker.is_some();
+    match frame {
+        None => {
+            let text = if w.paused { "Paused" } else { "Waiting for the picture…" };
+            f.render_widget(Paragraph::new(Span::styled(text, dim())).alignment(Alignment::Center), inner);
+        }
+        Some(fr) => match crate::graphics::mode() {
+            // Kitty pictures sit above the text, so keep the cells empty and
+            // leave them out while a popup covers the screen.
+            crate::graphics::Graphics::Kitty => {
+                f.render_widget(Clear, inner);
+                if !popup_open {
+                    app.kitty_area = Some(inner);
+                }
+            }
+            crate::graphics::Graphics::HalfBlocks => {
+                f.render_widget(
+                    Paragraph::new(crate::graphics::halfblock_lines(&fr, inner.width, inner.height)),
+                    inner,
+                );
+            }
+        },
+    }
+    rest
 }
 
 fn draw_messages(
@@ -833,6 +883,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("P", "pause / resume the stream"),
         ("Enter on a LIVE person", "watch their stream (in a window)"),
         ("W", "stop watching"),
+        ("V", "show / hide the stream inside chinwag"),
         ("", ""),
         ("q, Ctrl+C", "quit"),
     ];
@@ -1014,6 +1065,19 @@ mod tests {
         assert!(s.contains("Screen + all desktop audio"));
         assert!(s.contains("› Screen + Firefox"));
         assert!(s.contains("Looking for apps playing audio"));
+    }
+
+    #[tokio::test]
+    async fn renders_inline_stream_with_halfblocks() {
+        let mut app = app();
+        app.guild_idx = 1;
+        app.open = Some(Id(3001));
+        app.watching = Some(crate::app::Watching::for_test("Alice", true));
+        let s = screen(&mut app, 120, 40);
+        println!("{s}");
+        assert!(s.contains("▶ Alice · V hide · W stop"));
+        assert!(s.contains("Waiting for the picture…"));
+        assert!(s.contains("hello world"), "messages still show below");
     }
 
     #[test]

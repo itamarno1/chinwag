@@ -89,6 +89,8 @@ pub struct Watching {
     pub phase: WatchPhase,
     pub size: Option<(usize, usize)>,
     pub paused: bool,
+    /// Show the picture inside chinwag's chat pane (V toggles).
+    pub inline: bool,
     rtc_server_id: Option<Id>,
     server: Option<(String, String)>,
     viewer: Option<StreamViewer>,
@@ -200,6 +202,26 @@ impl VoiceCall {
     }
 }
 
+#[cfg(test)]
+impl Watching {
+    pub fn for_test(name: &str, inline: bool) -> Self {
+        Watching {
+            key: String::new(),
+            user: Id(1),
+            name: name.into(),
+            phase: WatchPhase::Connecting,
+            size: None,
+            paused: false,
+            inline,
+            rtc_server_id: None,
+            server: None,
+            viewer: None,
+            window: None,
+            seq: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     Category,
@@ -297,6 +319,11 @@ pub struct App {
     pub stream: Option<GoLive>,
     /// A stream we're watching.
     pub watching: Option<Watching>,
+    /// Where the ui put the kitty-graphics picture this frame.
+    pub kitty_area: Option<ratatui::layout::Rect>,
+    kitty: crate::graphics::KittyView,
+    /// Picture number last drawn inline (to redraw only for new pictures).
+    inline_drawn: u64,
     /// Where a watched stream's sound goes: the current call's speakers.
     stream_sound: std::sync::Arc<std::sync::Mutex<Option<StreamAudioOut>>>,
     /// The screen-share dialog is open.
@@ -349,6 +376,9 @@ impl App {
             stream: None,
             watching: None,
             stream_sound: Default::default(),
+            kitty_area: None,
+            kitty: Default::default(),
+            inline_drawn: 0,
             picking_screen: false,
             audio_picker: None,
             share_audio: AudioChoice::None,
@@ -397,6 +427,7 @@ impl App {
         while !self.quit {
             if dirty {
                 terminal.draw(|f| ui::draw(f, &mut self))?;
+                self.flush_kitty();
                 dirty = false;
                 if std::mem::take(&mut self.want_history)
                     && let Some(ch) = self.open
@@ -428,11 +459,22 @@ impl App {
                 }
                 Some(m) = app_rx.recv() => { self.on_app_msg(m); dirty = true; }
                 _ = tick.tick() => { dirty |= self.on_tick(); }
-                _ = meter_tick.tick(), if self.settings.is_some() => { dirty = true; }
+                _ = meter_tick.tick(), if self.settings.is_some() || self.inline_video() => {
+                    if self.settings.is_some() {
+                        dirty = true;
+                    }
+                    let n = self.watch_frames().map_or(0, |f| f.counter());
+                    if n != self.inline_drawn {
+                        self.inline_drawn = n;
+                        dirty = true;
+                    }
+                }
             }
         }
         self.settings = None;
         self.stop_watching();
+        self.kitty_area = None;
+        self.flush_kitty();
         self.stop_stream();
         self.leave_voice();
         self.client.shutdown();
@@ -649,6 +691,14 @@ impl App {
             KeyCode::Char('D') => self.toggle_deaf(),
             KeyCode::Char('S') => self.toggle_stream(),
             KeyCode::Char('P') => self.toggle_stream_pause(),
+            KeyCode::Char('V') => match self.watching.as_mut() {
+                Some(w) => {
+                    w.inline = !w.inline;
+                    let msg = if w.inline { "Showing the stream here" } else { "Stream hidden here" };
+                    self.info(msg);
+                }
+                None => self.info("V shows a stream you're watching inside chinwag"),
+            },
             KeyCode::Char('W') => {
                 if self.watching.is_some() {
                     self.stop_watching();
@@ -1721,6 +1771,7 @@ impl App {
         let key = Client::stream_key(guild, channel, user);
         self.client.watch_stream(&key);
         self.info(format!("Joining {name}'s stream…"));
+        let inline = matches!(self.config.settings.stream.watch_in.as_str(), "terminal" | "both");
         self.watching = Some(Watching {
             key,
             user,
@@ -1728,6 +1779,7 @@ impl App {
             phase: WatchPhase::Requested,
             size: None,
             paused: false,
+            inline,
             rtc_server_id: None,
             server: None,
             viewer: None,
@@ -1770,18 +1822,27 @@ impl App {
         });
         let (viewer, mut rx) = StreamViewer::start(info, w.user.0, Some(audio));
         let closed = tx.clone();
-        let opened =
+        let want_window = self.config.settings.stream.watch_in != "terminal";
+        let opened = if want_window {
             crate::video_window::VideoWindow::open(format!("{} · chinwag", w.name), viewer.frames(), move || {
                 let _ = closed.send(AppMsg::WatchWindowClosed(seq));
-            });
+            })
+            .map(Some)
+        } else {
+            Ok(None)
+        };
         w.viewer = Some(viewer);
         w.phase = WatchPhase::Connecting;
         let failed = match opened {
             Ok(win) => {
-                w.window = Some(win);
+                w.window = win;
                 None
             }
-            Err(e) => Some(e),
+            Err(e) => {
+                // No window: show it here instead.
+                w.inline = true;
+                Some(e)
+            }
         };
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
@@ -1791,7 +1852,31 @@ impl App {
             }
         });
         if let Some(e) = failed {
-            self.error(format!("Can't open the stream window: {e}"));
+            self.error(format!("Can't open a window ({e}); showing the stream here"));
+        }
+    }
+
+    /// Pictures of the stream being watched, once connected.
+    pub fn watch_frames(&self) -> Option<std::sync::Arc<chinwag_stream::FrameSlot>> {
+        self.watching.as_ref()?.viewer.as_ref().map(|v| v.frames())
+    }
+
+    /// Whether the chat pane shows the stream being watched.
+    pub fn inline_video(&self) -> bool {
+        self.watching.as_ref().is_some_and(|w| w.inline)
+    }
+
+    /// Draws (or removes) the kitty-graphics picture after a screen update.
+    fn flush_kitty(&mut self) {
+        if crate::graphics::mode() != crate::graphics::Graphics::Kitty {
+            return;
+        }
+        let slot = self.watch_frames();
+        let frame = slot.as_ref().and_then(|s| s.latest());
+        let counter = slot.as_ref().map_or(0, |s| s.counter());
+        let area = self.kitty_area;
+        if let Err(e) = self.kitty.update(&mut std::io::stdout(), area, frame.as_deref(), counter) {
+            tracing::debug!("kitty picture failed: {e}");
         }
     }
 

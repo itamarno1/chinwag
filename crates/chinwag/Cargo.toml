@@ -9,6 +9,7 @@ description = "A lightweight, open-source terminal client for Discord"
 
 [dependencies]
 anyhow = "1.0.105"
+base64 = "0.23.1"
 chinwag-core = { version = "0.1.0", path = "../chinwag-core" }
 chinwag-stream = { version = "0.1.0", path = "../chinwag-stream" }
 chinwag-voice = { version = "0.1.0", path = "../chinwag-voice" }

@@ -40,7 +40,10 @@ Alpha. What works:
   limit without Nitro); choose more in the settings.
 - **Watching streams (new, alpha):** people who are live show `LIVE` under
   the voice channel. Select one and press Enter to watch their stream in a
-  separate window; `W` (or closing the window) stops. H.264 streams only
+  separate window, inside chinwag, or both (setting "Watch streams in"; `V`
+  shows or hides it inside chinwag). Inside chinwag the picture uses the
+  kitty graphics protocol (kitty, Ghostty, WezTerm, Konsole…) or coloured
+  half-block characters in any other terminal. `W` (or closing the window) stops. H.264 streams only
   for now. The stream's sound plays through your call audio.
 - **Quick switcher (Ctrl+K):** jump to any channel, DM or server by typing
   part of its name. Start with `@`, `#` or `*` to search only DMs,
@@ -127,6 +130,7 @@ then not saved anywhere).
 | `S` / `P` | Share your screen (Go Live) or stop / pause |
 | `Enter` on a LIVE person | Watch their stream |
 | `W` | Stop watching |
+| `V` | Show / hide the watched stream inside chinwag |
 | `,` | Settings |
 | `?` | Help |
 | `q`, `Ctrl+C` | Quit |
@@ -149,6 +153,7 @@ auto_rejoin = true       # rejoin when someone's audio stops arriving
 [stream]
 quality = "720p30"       # 480p30 … 1440p60; above 720p30 needs Nitro
 audio = "ask"            # ask, none, or desktop (sound shared with the screen)
+watch_in = "window"      # where watched streams show: window, terminal, both
 
 [notifications]
 enabled = true

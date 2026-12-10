@@ -44,7 +44,12 @@ pub struct StreamConfig {
     pub quality: String,
     /// Audio to share with the screen: `ask`, `none` or `desktop`.
     pub audio: String,
+    /// Where watched streams show: `window`, `terminal` or `both`.
+    pub watch_in: String,
 }
+
+/// Values for `stream.watch_in`.
+pub const WATCH_IN: [&str; 3] = ["window", "terminal", "both"];
 
 /// Values for `stream.audio`.
 pub const STREAM_AUDIO: [&str; 3] = ["ask", "none", "desktop"];
@@ -71,7 +76,7 @@ impl Default for VoiceConfig {
 
 impl Default for StreamConfig {
     fn default() -> Self {
-        Self { quality: "720p30".into(), audio: "ask".into() }
+        Self { quality: "720p30".into(), audio: "ask".into(), watch_in: "window".into() }
     }
 }
 
@@ -91,12 +96,13 @@ pub enum Key {
     AutoRejoin,
     StreamQuality,
     StreamAudio,
+    WatchIn,
     Notifications,
     NotificationText,
 }
 
 impl Key {
-    pub const ALL: [Key; 9] = [
+    pub const ALL: [Key; 10] = [
         Key::MicThreshold,
         Key::InputDevice,
         Key::OutputDevice,
@@ -104,6 +110,7 @@ impl Key {
         Key::AutoRejoin,
         Key::StreamQuality,
         Key::StreamAudio,
+        Key::WatchIn,
         Key::Notifications,
         Key::NotificationText,
     ];
@@ -117,6 +124,7 @@ impl Key {
             Key::AutoRejoin => ("voice", "auto_rejoin"),
             Key::StreamQuality => ("stream", "quality"),
             Key::StreamAudio => ("stream", "audio"),
+            Key::WatchIn => ("stream", "watch_in"),
             Key::Notifications => ("notifications", "enabled"),
             Key::NotificationText => ("notifications", "show_text"),
         }
@@ -153,6 +161,9 @@ quality = "720p30"
 # Audio to share with the screen: "ask" (choose each time), "none", or
 # "desktop" (everything you hear except the voice call).
 audio = "ask"
+# Where other people's streams show when you watch them: "window" (a
+# separate window), "terminal" (inside chinwag) or "both".
+watch_in = "window"
 
 [notifications]
 # Desktop notifications for DMs and mentions.
@@ -309,6 +320,11 @@ fn parse(text: &str) -> Result<(Settings, Vec<String>), String> {
         warnings.push(format!("stream.audio \"{a}\" must be ask, none or desktop; using ask"));
         *a = StreamConfig::default().audio;
     }
+    let w = &mut settings.stream.watch_in;
+    if !WATCH_IN.contains(&w.as_str()) {
+        warnings.push(format!("stream.watch_in \"{w}\" must be window, terminal or both; using window"));
+        *w = StreamConfig::default().watch_in;
+    }
     Ok((settings, warnings))
 }
 
@@ -329,6 +345,7 @@ fn set_key(doc: &mut DocumentMut, key: Key, s: &Settings) {
         Key::AutoRejoin => Some(value(s.voice.auto_rejoin)),
         Key::StreamQuality => Some(value(s.stream.quality.clone())),
         Key::StreamAudio => Some(value(s.stream.audio.clone())),
+        Key::WatchIn => Some(value(s.stream.watch_in.clone())),
         Key::Notifications => Some(value(s.notifications.enabled)),
         Key::NotificationText => Some(value(s.notifications.show_text)),
     };

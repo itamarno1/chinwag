@@ -4,6 +4,7 @@ mod app;
 mod auth;
 mod config;
 mod fuzzy;
+mod graphics;
 mod input;
 mod login;
 mod notify;
@@ -104,6 +105,10 @@ async fn main() -> Result<()> {
     // scribble over the UI. Send it to the log file instead while the UI runs.
     redirect_stderr_to_log();
     let mut terminal = ratatui::init();
+    // Ask once (in raw mode, before input is read) how to draw pictures.
+    // Terminals that don't know the question may print it: start clean.
+    graphics::detect();
+    let _ = execute!(std::io::stdout(), crossterm::terminal::Clear(crossterm::terminal::ClearType::All));
     // ratatui's hook restores the terminal; only do that for the UI thread.
     // Panics elsewhere (background tasks) are logged instead of drawn over the UI.
     let ui_hook = std::panic::take_hook();
