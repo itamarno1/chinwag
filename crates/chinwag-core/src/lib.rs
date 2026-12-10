@@ -159,6 +159,14 @@ impl Client {
         let _ = self.cmds.send(Command::Send(json!({ "op": 22, "d": { "stream_key": key, "paused": paused } })));
     }
 
+    /// Starts watching someone's stream in the voice channel we're in.
+    /// Discord answers with `Event::Stream` and `Event::StreamServer` for
+    /// that key (or `Event::StreamDelete` if it can't be watched).
+    pub fn watch_stream(&self, key: &str) {
+        let _ = self.cmds.send(Command::Send(json!({ "op": 20, "d": { "stream_key": key } })));
+    }
+
+    /// Stops our stream, or stops watching someone else's.
     pub fn delete_stream(&self, key: &str) {
         let _ = self.cmds.send(Command::Send(json!({ "op": 19, "d": { "stream_key": key } })));
     }

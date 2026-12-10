@@ -10,11 +10,13 @@ pub mod audio;
 pub mod audio_capture;
 #[cfg(feature = "capture")]
 pub mod capture;
+mod depacketize;
 mod encoder;
 mod gateway;
 mod media;
 pub mod rtp;
 pub mod source;
+pub mod watch;
 
 pub use audio::{AudioSource, TestTone};
 #[cfg(feature = "capture")]
@@ -22,6 +24,7 @@ pub use audio_capture::{AudioApp, AudioCapture, AudioTarget, list_audio_apps};
 #[cfg(feature = "capture")]
 pub use capture::{CaptureError, ScreenCapture};
 pub use source::{Frame, FrameSource, TestPattern};
+pub use watch::{FrameSlot, StreamViewer, VideoFrame, WatchEvent};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32};

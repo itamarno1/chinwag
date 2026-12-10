@@ -1,8 +1,8 @@
 //! Drawing. Reads the store under a short-lived lock and renders the panes.
 
 use crate::app::{
-    App, AudioPicker, Compose, Conn, EntryKind, Focus, StreamPhase, SwitchKind, Switcher, VoicePhase, display_path,
-    entries_for,
+    App, AudioPicker, Compose, Conn, EntryKind, Focus, StreamPhase, SwitchKind, Switcher, VoicePhase, WatchPhase,
+    display_path, entries_for,
 };
 use crate::config::Key;
 use crate::render::{self, Ctx, dim};
@@ -473,7 +473,9 @@ fn draw_channels(f: &mut Frame, app: &mut App, st: &Store, area: Rect) {
                 }
                 EntryKind::VoiceMember => {
                     let mut tags = String::new();
-                    if e.live {
+                    if app.watching.as_ref().is_some_and(|w| w.user == e.id) {
+                        tags.push_str(" ▶ watching");
+                    } else if e.live {
                         tags.push_str(" LIVE");
                     }
                     if e.deaf {
@@ -766,6 +768,17 @@ fn draw_status(f: &mut Frame, app: &App, st: &Store, area: Rect) {
         };
         left.push(Span::styled(text, style));
     }
+    if let Some(w) = &app.watching {
+        let text = match (w.phase, w.size) {
+            (WatchPhase::Requested, _) => format!("  │ ▶ joining {}'s stream…", w.name),
+            (WatchPhase::Connecting, _) | (_, None) => format!("  │ ▶ {}'s stream · waiting for the picture…", w.name),
+            (WatchPhase::Watching, Some((ww, hh))) if w.paused => {
+                format!("  │ ▶ {}'s stream · paused · {ww}×{hh} (W to stop)", w.name)
+            }
+            (WatchPhase::Watching, Some((ww, hh))) => format!("  │ ▶ watching {} · {ww}×{hh} (W to stop)", w.name),
+        };
+        left.push(Span::styled(text, Style::new().fg(Color::Magenta)));
+    }
     if app.confirm_delete.is_some() {
         left.push(Span::styled(
             "  Delete this message? y / n",
@@ -818,6 +831,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("X", "leave voice"),
         ("S", "share your screen (Go Live, with sound) / stop"),
         ("P", "pause / resume the stream"),
+        ("Enter on a LIVE person", "watch their stream (in a window)"),
+        ("W", "stop watching"),
         ("", ""),
         ("q, Ctrl+C", "quit"),
     ];

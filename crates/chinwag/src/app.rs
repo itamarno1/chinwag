@@ -10,7 +10,7 @@ use chinwag_core::store::{Store, Update};
 use chinwag_core::{Client, Event, Id};
 use chinwag_stream::{
     AudioApp, AudioCapture, AudioSource, AudioTarget, CaptureError, FrameSource, ScreenCapture, StreamEvent,
-    StreamInfo, StreamSession, StreamSettings, TestPattern, TestTone,
+    StreamInfo, StreamSession, StreamSettings, StreamViewer, TestPattern, TestTone, WatchEvent,
 };
 use chinwag_voice::{ConnectInfo, DeviceChoice, MicTest, VoiceEvent, VoiceSession, VoiceSettings};
 use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -67,6 +67,33 @@ pub enum AppMsg {
     Rejoin(Id, Id),
     /// Programs playing audio, for the stream audio picker.
     AudioApps(Result<Vec<AudioApp>, String>),
+    Watch(u64, WatchEvent),
+    /// The stream window was closed (tagged with the watch attempt).
+    WatchWindowClosed(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchPhase {
+    /// Asked Discord to join the stream.
+    Requested,
+    /// Connected; waiting for the first picture.
+    Connecting,
+    Watching,
+}
+
+/// Someone else's stream we're watching.
+pub struct Watching {
+    pub key: String,
+    pub user: Id,
+    pub name: String,
+    pub phase: WatchPhase,
+    pub size: Option<(usize, usize)>,
+    pub paused: bool,
+    rtc_server_id: Option<Id>,
+    server: Option<(String, String)>,
+    viewer: Option<StreamViewer>,
+    window: Option<crate::video_window::VideoWindow>,
+    seq: u64,
 }
 
 /// What sound goes along with a screen share.
@@ -200,7 +227,12 @@ pub struct Entry {
 
 impl Entry {
     pub fn selectable(&self) -> bool {
-        !matches!(self.kind, EntryKind::Category | EntryKind::VoiceMember)
+        match self.kind {
+            EntryKind::Category => false,
+            // Streaming people can be selected to watch them.
+            EntryKind::VoiceMember => self.live,
+            _ => true,
+        }
     }
 }
 
@@ -263,6 +295,8 @@ pub struct App {
     pub term_focused: bool,
     pub voice: Option<VoiceCall>,
     pub stream: Option<GoLive>,
+    /// A stream we're watching.
+    pub watching: Option<Watching>,
     /// The screen-share dialog is open.
     pub picking_screen: bool,
     /// Choosing the sound to share (before the screen-share dialog).
@@ -311,6 +345,7 @@ impl App {
             term_focused: true,
             voice: None,
             stream: None,
+            watching: None,
             picking_screen: false,
             audio_picker: None,
             share_audio: AudioChoice::None,
@@ -394,6 +429,7 @@ impl App {
             }
         }
         self.settings = None;
+        self.stop_watching();
         self.stop_stream();
         self.leave_voice();
         self.client.shutdown();
@@ -415,6 +451,7 @@ impl App {
                 self.subscribed.clear();
                 // A new gateway session invalidates voice and stream connections.
                 self.stream = None;
+                self.watching = None;
                 if let Some((guild, channel)) = self.voice.as_ref().map(|c| (c.guild, c.channel)) {
                     self.voice = Some(VoiceCall::new(guild, channel));
                     self.send_voice_state();
@@ -476,6 +513,13 @@ impl App {
             AppMsg::Capture(res) => self.on_capture(res),
             AppMsg::Rejoin(guild, channel) => self.finish_rejoin(guild, channel),
             AppMsg::AudioApps(res) => self.on_audio_apps(res),
+            AppMsg::Watch(seq, ev) => self.on_watch_event(seq, ev),
+            AppMsg::WatchWindowClosed(seq) => {
+                if self.watching.as_ref().is_some_and(|w| w.seq == seq) {
+                    self.stop_watching();
+                    self.info("Stopped watching");
+                }
+            }
             AppMsg::History(ch, res) => {
                 self.loading.remove(&ch);
                 match res {
@@ -602,6 +646,14 @@ impl App {
             KeyCode::Char('D') => self.toggle_deaf(),
             KeyCode::Char('S') => self.toggle_stream(),
             KeyCode::Char('P') => self.toggle_stream_pause(),
+            KeyCode::Char('W') => {
+                if self.watching.is_some() {
+                    self.stop_watching();
+                    self.info("Stopped watching");
+                } else {
+                    self.info("Select someone marked LIVE in your voice channel and press Enter to watch");
+                }
+            }
             KeyCode::Char('X') => {
                 if self.voice.is_some() {
                     self.leave_voice();
@@ -936,6 +988,18 @@ impl App {
                             if let Some(g) = self.current_guild_id() {
                                 self.join_voice(g, e.id);
                             }
+                        }
+                        EntryKind::VoiceMember => {
+                            // The voice channel is the nearest one above.
+                            let channel = entries[..self.channel_idx]
+                                .iter()
+                                .rev()
+                                .find(|x| x.kind == EntryKind::Voice)
+                                .map(|x| x.id);
+                            if let (Some(g), Some(ch)) = (self.current_guild_id(), channel) {
+                                self.toggle_watch(g, ch, e.id, e.label.clone());
+                            }
+                            return;
                         }
                         _ => {}
                     }
@@ -1293,6 +1357,7 @@ impl App {
     }
 
     pub fn leave_voice(&mut self) {
+        self.stop_watching();
         self.stop_stream();
         if let Some(call) = self.voice.take() {
             self.client.update_voice_state(Some(call.guild), None, self.voice_muted, self.voice_deaf);
@@ -1517,6 +1582,13 @@ impl App {
     }
 
     fn on_stream(&mut self, st: GoLiveStream) {
+        if let Some(w) = self.watching.as_mut().filter(|w| w.key == st.stream_key) {
+            if st.rtc_server_id.is_some() {
+                w.rtc_server_id = st.rtc_server_id;
+            }
+            w.paused = st.paused;
+            return self.watch_try_start();
+        }
         let Some(s) = self.stream.as_mut().filter(|s| s.key == st.stream_key) else { return };
         if st.rtc_server_id.is_some() {
             s.rtc_server_id = st.rtc_server_id;
@@ -1526,6 +1598,16 @@ impl App {
     }
 
     fn on_stream_server(&mut self, ss: StreamServer) {
+        if let Some(w) = self.watching.as_mut().filter(|w| w.key == ss.stream_key) {
+            if w.viewer.is_some() {
+                // Moved to another server: reconnect.
+                w.viewer = None;
+                w.window = None;
+                w.phase = WatchPhase::Requested;
+            }
+            w.server = ss.endpoint.map(|e| (e, ss.token));
+            return self.watch_try_start();
+        }
         let Some(s) = self.stream.as_mut().filter(|s| s.key == ss.stream_key) else { return };
         if s.session.is_some() {
             // The picture source already went to the old connection.
@@ -1538,6 +1620,16 @@ impl App {
     }
 
     fn on_stream_delete(&mut self, sd: StreamDelete) {
+        if self.watching.as_ref().is_some_and(|w| w.key == sd.stream_key) {
+            let name = self.watching.take().map(|w| w.name).unwrap_or_default();
+            match sd.reason.as_deref() {
+                Some("user_requested") => {}
+                Some("stream_full") => self.error(format!("{name}'s stream is full")),
+                Some(reason) => self.error(format!("{name}'s stream ended ({})", reason.replace('_', " "))),
+                None => self.info(format!("{name}'s stream ended")),
+            }
+            return;
+        }
         if self.stream.as_ref().is_none_or(|s| s.key != sd.stream_key) {
             return;
         }
@@ -1602,6 +1694,116 @@ impl App {
             StreamEvent::Failed(e) => {
                 self.stop_stream();
                 self.error(format!("Stream failed: {e}"));
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- watching
+
+    fn toggle_watch(&mut self, guild: Id, channel: Id, user: Id, name: String) {
+        if self.watching.as_ref().is_some_and(|w| w.user == user) {
+            self.stop_watching();
+            self.info("Stopped watching");
+            return;
+        }
+        if self.client.store().my_id() == Some(user) {
+            self.info("That's your own stream");
+            return;
+        }
+        if !self.voice.as_ref().is_some_and(|c| c.channel == channel && c.phase == VoicePhase::Connected) {
+            self.error("Join this voice channel first to watch streams in it");
+            return;
+        }
+        self.stop_watching();
+        let key = Client::stream_key(guild, channel, user);
+        self.client.watch_stream(&key);
+        self.info(format!("Joining {name}'s stream…"));
+        self.watching = Some(Watching {
+            key,
+            user,
+            name,
+            phase: WatchPhase::Requested,
+            size: None,
+            paused: false,
+            rtc_server_id: None,
+            server: None,
+            viewer: None,
+            window: None,
+            seq: 0,
+        });
+    }
+
+    pub fn stop_watching(&mut self) {
+        if let Some(w) = self.watching.take() {
+            self.client.delete_stream(&w.key);
+        }
+    }
+
+    fn watch_try_start(&mut self) {
+        let (me, session_id) = {
+            let st = self.client.store();
+            (st.my_id(), st.session_id.clone())
+        };
+        let user_agent = self.client.http().props().user_agent.clone();
+        let tx = self.tx.clone();
+        let Some(w) = self.watching.as_mut() else { return };
+        if w.viewer.is_some() {
+            return;
+        }
+        let (Some(rtc), Some((endpoint, token)), Some(me), Some(session_id)) =
+            (w.rtc_server_id, w.server.clone(), me, session_id)
+        else {
+            return;
+        };
+        self.voice_seq += 1;
+        w.seq = self.voice_seq;
+        let seq = w.seq;
+        let info = StreamInfo { rtc_server_id: rtc.0, user_id: me.0, session_id, endpoint, token, user_agent };
+        let (viewer, mut rx) = StreamViewer::start(info, w.user.0);
+        let closed = tx.clone();
+        let opened =
+            crate::video_window::VideoWindow::open(format!("{} · chinwag", w.name), viewer.frames(), move || {
+                let _ = closed.send(AppMsg::WatchWindowClosed(seq));
+            });
+        w.viewer = Some(viewer);
+        w.phase = WatchPhase::Connecting;
+        let failed = match opened {
+            Ok(win) => {
+                w.window = Some(win);
+                None
+            }
+            Err(e) => Some(e),
+        };
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if tx.send(AppMsg::Watch(seq, ev)).is_err() {
+                    break;
+                }
+            }
+        });
+        if let Some(e) = failed {
+            self.error(format!("Can't open the stream window: {e}"));
+        }
+    }
+
+    fn on_watch_event(&mut self, seq: u64, ev: WatchEvent) {
+        let Some(w) = self.watching.as_mut().filter(|w| w.seq == seq) else { return };
+        match ev {
+            WatchEvent::Connected => tracing::info!("watching: connected"),
+            WatchEvent::Video { width, height } => {
+                w.size = Some((width, height));
+                if w.phase != WatchPhase::Watching {
+                    w.phase = WatchPhase::Watching;
+                    let msg = format!("Watching {} ({width}×{height}); W to stop", w.name);
+                    self.info(msg);
+                }
+            }
+            WatchEvent::Paused(p) => w.paused = p,
+            WatchEvent::Ended => {}
+            WatchEvent::Failed(e) => {
+                let name = w.name.clone();
+                self.stop_watching();
+                self.error(format!("Watching {name} failed: {e}"));
             }
         }
     }

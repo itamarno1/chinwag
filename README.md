@@ -38,6 +38,10 @@ Alpha. What works:
   audio" leaves out the voice call itself, so nobody hears it twice. Video is H.264 (encoded on the CPU with OpenH264)
   and end-to-end encrypted with DAVE. Default quality is 720p30 (Discord's
   limit without Nitro); choose more in the settings.
+- **Watching streams (new, alpha):** people who are live show `LIVE` under
+  the voice channel. Select one and press Enter to watch their stream in a
+  separate window; `W` (or closing the window) stops. H.264 streams only
+  for now; stream sound isn't played yet.
 - **Quick switcher (Ctrl+K):** jump to any channel, DM or server by typing
   part of its name. Start with `@`, `#` or `*` to search only DMs,
   channels or servers.
@@ -54,7 +58,7 @@ Alpha. What works:
   and speakers, joining voice muted, stream quality and notifications. See
   [Settings](#settings).
 
-Not yet: watching other people's streams, DM calls, camera,
+Not yet: stream sound when watching, VP8/AV1 streams, DM calls, camera,
 captcha prompts, threads and forum channels, member list,
 reactions, image previews, server folders.
 
@@ -121,6 +125,8 @@ then not saved anywhere).
 | `Enter` on a 🔊 channel | Join voice |
 | `m` / `D` / `X` | Mute / deafen / leave voice |
 | `S` / `P` | Share your screen (Go Live) or stop / pause |
+| `Enter` on a LIVE person | Watch their stream |
+| `W` | Stop watching |
 | `,` | Settings |
 | `?` | Help |
 | `q`, `Ctrl+C` | Quit |

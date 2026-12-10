@@ -217,6 +217,101 @@ pub fn sender_report(ssrc: u32, rtp_ts: u32, packets: u32, octets: u32) -> ([u8;
     (header, body)
 }
 
+/// The parts of a received RTP header we need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtpHeader {
+    pub marker: bool,
+    pub payload_type: u8,
+    pub seq: u16,
+    pub ts: u32,
+    pub ssrc: u32,
+    /// Bytes sent in the clear (fixed header, CSRCs and the extension
+    /// preamble); the rest is encrypted in the rtpsize modes.
+    pub clear_len: usize,
+    /// Length of the extension elements (they open the decrypted part).
+    pub extension_len: usize,
+    pub padding: bool,
+}
+
+/// Parses an RTP header (before decryption).
+pub fn parse_rtp(packet: &[u8]) -> Option<RtpHeader> {
+    if packet.len() < 12 || packet[0] >> 6 != 2 {
+        return None;
+    }
+    let csrcs = (packet[0] & 0x0F) as usize;
+    let mut clear_len = 12 + 4 * csrcs;
+    let mut extension_len = 0;
+    if packet[0] & 0x10 != 0 {
+        let words = u16::from_be_bytes([*packet.get(clear_len + 2)?, *packet.get(clear_len + 3)?]) as usize;
+        clear_len += 4;
+        extension_len = words * 4;
+    }
+    if packet.len() < clear_len {
+        return None;
+    }
+    Some(RtpHeader {
+        marker: packet[1] & 0x80 != 0,
+        payload_type: packet[1] & 0x7F,
+        seq: u16::from_be_bytes([packet[2], packet[3]]),
+        ts: u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]),
+        ssrc: u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]),
+        clear_len,
+        extension_len,
+        padding: packet[0] & 0x20 != 0,
+    })
+}
+
+/// The media payload of a decrypted RTP packet (`plain` = clear header
+/// followed by the decrypted part): skips extensions, removes padding.
+pub fn rtp_payload<'a>(h: &RtpHeader, plain: &'a [u8]) -> Option<&'a [u8]> {
+    let mut end = plain.len();
+    if h.padding {
+        end = end.checked_sub(*plain.last()? as usize)?;
+    }
+    plain.get(h.clear_len + h.extension_len..end)
+}
+
+/// RTCP Picture Loss Indication (asks the sender for a keyframe):
+/// (clear 8-byte header, body to encrypt).
+pub fn rtcp_pli(sender_ssrc: u32, media_ssrc: u32) -> ([u8; 8], Vec<u8>) {
+    let mut header = [0x81, 206, 0, 2, 0, 0, 0, 0];
+    header[4..8].copy_from_slice(&sender_ssrc.to_be_bytes());
+    (header, media_ssrc.to_be_bytes().to_vec())
+}
+
+/// RTCP Generic NACK for lost sequence numbers.
+pub fn rtcp_nack(sender_ssrc: u32, media_ssrc: u32, lost: &[u16]) -> ([u8; 8], Vec<u8>) {
+    let mut sorted = lost.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut fcis: Vec<(u16, u16)> = Vec::new();
+    for s in sorted {
+        match fcis.last_mut() {
+            Some((pid, blp)) if s.wrapping_sub(*pid) >= 1 && s.wrapping_sub(*pid) <= 16 => {
+                *blp |= 1 << (s.wrapping_sub(*pid) - 1);
+            }
+            _ => fcis.push((s, 0)),
+        }
+    }
+    let mut body = media_ssrc.to_be_bytes().to_vec();
+    for (pid, blp) in &fcis {
+        body.extend_from_slice(&pid.to_be_bytes());
+        body.extend_from_slice(&blp.to_be_bytes());
+    }
+    let words = (8 + body.len()) / 4 - 1;
+    let mut header = [0x81, 205, 0, 0, 0, 0, 0, 0];
+    header[2..4].copy_from_slice(&(words as u16).to_be_bytes());
+    header[4..8].copy_from_slice(&sender_ssrc.to_be_bytes());
+    (header, body)
+}
+
+/// An empty RTCP Receiver Report, sent now and then to keep the UDP path open.
+pub fn rtcp_receiver_report(sender_ssrc: u32) -> [u8; 8] {
+    let mut header = [0x80, 201, 0, 1, 0, 0, 0, 0];
+    header[4..8].copy_from_slice(&sender_ssrc.to_be_bytes());
+    header
+}
+
 /// What a viewer (through Discord's server) asked us for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Feedback {
@@ -375,6 +470,29 @@ mod tests {
         assert_eq!(fb, vec![Feedback::Keyframe, Feedback::Nack(vec![16, 17, 19]), Feedback::Keyframe]);
         assert!(parse_rtcp(&pli, 999).is_empty(), "feedback for other SSRCs is ignored");
         assert!(is_rtcp(&compound) && !is_rtcp(&[0x90, 101, 0, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn receive_side_roundtrip() {
+        let key = [9u8; 32];
+        let mut tx = Transport::new(&key, 1).unwrap();
+        let rx = Transport::new(&key, 0).unwrap();
+        let pkt = video_packet(&mut tx, true, 700, 90_000, 42, b"frame");
+        let h = parse_rtp(&pkt).unwrap();
+        assert_eq!((h.marker, h.payload_type, h.seq, h.ts, h.ssrc), (true, VIDEO_PT, 700, 90_000, 42));
+        assert_eq!((h.clear_len, h.extension_len), (16, 4));
+        let plain = rx.open(&pkt, h.clear_len).unwrap();
+        assert_eq!(rtp_payload(&h, &plain), Some(&b"frame"[..]));
+
+        // Our own NACK and PLI parse back as feedback.
+        let (hd, body) = rtcp_nack(1, 42, &[10, 11, 13, 40]);
+        let mut nack = hd.to_vec();
+        nack.extend(body);
+        assert_eq!(parse_rtcp(&nack, 42), vec![Feedback::Nack(vec![10, 11, 13, 40])]);
+        let (hd, body) = rtcp_pli(1, 42);
+        let mut pli = hd.to_vec();
+        pli.extend(body);
+        assert_eq!(parse_rtcp(&pli, 42), vec![Feedback::Keyframe]);
     }
 
     #[test]

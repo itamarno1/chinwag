@@ -10,6 +10,7 @@ mod notify;
 mod render;
 mod settings;
 mod ui;
+mod video_window;
 
 use anyhow::{Context, Result};
 use chinwag_core::{Client, ClientProperties, Error as CoreError, Event, Http};

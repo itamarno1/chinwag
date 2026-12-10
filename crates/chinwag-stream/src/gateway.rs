@@ -19,19 +19,19 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
-const MODE: &str = "aead_aes256_gcm_rtpsize";
+pub(crate) const MODE: &str = "aead_aes256_gcm_rtpsize";
 
-enum Out {
+pub(crate) enum Out {
     Json(Value),
     Binary(Vec<u8>),
 }
 
-struct Ready {
-    audio_ssrc: u32,
-    video_ssrc: u32,
-    rtx_ssrc: u32,
-    ip: String,
-    port: u16,
+pub(crate) struct Ready {
+    pub audio_ssrc: u32,
+    pub video_ssrc: u32,
+    pub rtx_ssrc: u32,
+    pub ip: String,
+    pub port: u16,
 }
 
 pub(crate) async fn run(
@@ -324,7 +324,7 @@ async fn session(
 }
 
 /// UDP socket plus IP discovery; returns our public address as Discord sees it.
-async fn discover(r: &Ready) -> Result<(std::net::UdpSocket, String, u16), String> {
+pub(crate) async fn discover(r: &Ready) -> Result<(std::net::UdpSocket, String, u16), String> {
     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.map_err(|e| e.to_string())?;
     socket.connect((r.ip.as_str(), r.port)).await.map_err(|e| format!("UDP connect failed: {e}"))?;
     let request = rtp::ip_discovery_request(r.audio_ssrc);
@@ -342,7 +342,7 @@ async fn discover(r: &Ready) -> Result<(std::net::UdpSocket, String, u16), Strin
     Err("no answer to UDP IP discovery (is UDP blocked?)".into())
 }
 
-fn reinit_dave(dave: &mut Dave, user_id: u64, channel_id: u64, out: &mut Vec<Out>) {
+pub(crate) fn reinit_dave(dave: &mut Dave, user_id: u64, channel_id: u64, out: &mut Vec<Out>) {
     match NonZeroU16::new(dave.version) {
         Some(v) => {
             let result = match dave.session.as_mut() {
@@ -378,7 +378,7 @@ fn reinit_dave(dave: &mut Dave, user_id: u64, channel_id: u64, out: &mut Vec<Out
     }
 }
 
-fn execute_transition(dave: &mut Dave, tid: u16) {
+pub(crate) fn execute_transition(dave: &mut Dave, tid: u16) {
     let Some(new_version) = dave.pending.remove(&tid) else {
         tracing::debug!("unknown DAVE transition {tid}");
         return;
@@ -394,7 +394,14 @@ fn execute_transition(dave: &mut Dave, tid: u16) {
     }
 }
 
-fn handle_binary(dave: &mut Dave, op: u8, payload: &[u8], user_id: u64, channel_id: u64, out: &mut Vec<Out>) {
+pub(crate) fn handle_binary(
+    dave: &mut Dave,
+    op: u8,
+    payload: &[u8],
+    user_id: u64,
+    channel_id: u64,
+    out: &mut Vec<Out>,
+) {
     match op {
         25 => {
             if let Some(s) = dave.session.as_mut()
