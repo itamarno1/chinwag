@@ -9,7 +9,8 @@ use chinwag_core::model::{GoLiveStream, StreamDelete, StreamServer, VoiceServer,
 use chinwag_core::store::{Store, Update};
 use chinwag_core::{Client, Event, Id};
 use chinwag_stream::{
-    CaptureError, FrameSource, ScreenCapture, StreamEvent, StreamInfo, StreamSession, StreamSettings, TestPattern,
+    AudioApp, AudioCapture, AudioSource, AudioTarget, CaptureError, FrameSource, ScreenCapture, StreamEvent,
+    StreamInfo, StreamSession, StreamSettings, TestPattern, TestTone,
 };
 use chinwag_voice::{ConnectInfo, DeviceChoice, MicTest, VoiceEvent, VoiceSession, VoiceSettings};
 use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -64,6 +65,48 @@ pub enum AppMsg {
     Capture(Result<ScreenCapture, CaptureError>),
     /// Time to rejoin a stuck call (guild, channel).
     Rejoin(Id, Id),
+    /// Programs playing audio, for the stream audio picker.
+    AudioApps(Result<Vec<AudioApp>, String>),
+}
+
+/// What sound goes along with a screen share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioChoice {
+    None,
+    Desktop,
+    App(String),
+    /// Beeps, for testing (with CHINWAG_STREAM_SOURCE=test).
+    Tone,
+}
+
+impl AudioChoice {
+    pub fn label(&self) -> String {
+        match self {
+            AudioChoice::None => "Screen only".into(),
+            AudioChoice::Desktop => "Screen + all desktop audio".into(),
+            AudioChoice::App(name) => format!("Screen + {name}"),
+            AudioChoice::Tone => "Screen + test tone".into(),
+        }
+    }
+
+    /// Short name for the status bar.
+    fn short(&self) -> Option<String> {
+        match self {
+            AudioChoice::None => None,
+            AudioChoice::Desktop => Some("desktop audio".into()),
+            AudioChoice::App(name) => Some(format!("{name} audio")),
+            AudioChoice::Tone => Some("test tone".into()),
+        }
+    }
+}
+
+/// The "what sound to share?" list shown when starting a screen share.
+pub struct AudioPicker {
+    pub items: Vec<(AudioChoice, String)>,
+    pub selected: usize,
+    /// Still asking PipeWire which programs play audio.
+    pub loading: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +126,9 @@ pub struct GoLive {
     pub viewers: usize,
     /// "test pattern" or "screen".
     pub source_name: &'static str,
+    /// What sound is shared, for the status bar.
+    pub audio_name: Option<String>,
+    audio: Option<Box<dyn AudioSource>>,
     rtc_server_id: Option<Id>,
     server: Option<(String, String)>,
     session: Option<StreamSession>,
@@ -219,6 +265,12 @@ pub struct App {
     pub stream: Option<GoLive>,
     /// The screen-share dialog is open.
     pub picking_screen: bool,
+    /// Choosing the sound to share (before the screen-share dialog).
+    pub audio_picker: Option<AudioPicker>,
+    /// The sound chosen for the screen share being set up.
+    share_audio: AudioChoice,
+    /// The last sound chosen this run, preselected next time.
+    last_audio: AudioChoice,
     pub voice_muted: bool,
     pub voice_deaf: bool,
     voice_seq: u64,
@@ -260,6 +312,9 @@ impl App {
             voice: None,
             stream: None,
             picking_screen: false,
+            audio_picker: None,
+            share_audio: AudioChoice::None,
+            last_audio: AudioChoice::None,
             voice_muted: false,
             voice_deaf: false,
             voice_seq: 0,
@@ -420,6 +475,7 @@ impl App {
             AppMsg::Stream(seq, ev) => self.on_stream_event(seq, ev),
             AppMsg::Capture(res) => self.on_capture(res),
             AppMsg::Rejoin(guild, channel) => self.finish_rejoin(guild, channel),
+            AppMsg::AudioApps(res) => self.on_audio_apps(res),
             AppMsg::History(ch, res) => {
                 self.loading.remove(&ch);
                 match res {
@@ -507,6 +563,9 @@ impl App {
         }
         if self.settings.is_some() {
             return self.on_settings_key(k);
+        }
+        if self.audio_picker.is_some() {
+            return self.on_audio_picker_key(k);
         }
         if let Some((ch, id)) = self.confirm_delete.take() {
             if k.code == KeyCode::Char('y') {
@@ -1282,7 +1341,91 @@ impl App {
             self.error("Join a voice channel first (and wait until it says connected)");
             return;
         }
-        if std::env::var("CHINWAG_STREAM_SOURCE").as_deref() == Ok("test") {
+        match self.config.settings.stream.audio.as_str() {
+            "none" => self.start_share(AudioChoice::None),
+            "desktop" => self.start_share(AudioChoice::Desktop),
+            _ => self.open_audio_picker(),
+        }
+    }
+
+    fn test_source() -> bool {
+        std::env::var("CHINWAG_STREAM_SOURCE").as_deref() == Ok("test")
+    }
+
+    fn open_audio_picker(&mut self) {
+        let mut items = vec![
+            (AudioChoice::None, "no sound".to_string()),
+            (AudioChoice::Desktop, "everything you hear, except this call".to_string()),
+        ];
+        if Self::test_source() {
+            items.push((AudioChoice::Tone, "beeps, for testing".to_string()));
+        }
+        if let AudioChoice::App(name) = &self.last_audio {
+            items.push((self.last_audio.clone(), format!("{name} (not playing right now?)")));
+        }
+        let selected = items.iter().position(|(c, _)| *c == self.last_audio).unwrap_or(0);
+        self.audio_picker = Some(AudioPicker { items, selected, loading: true, error: None });
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.send(AppMsg::AudioApps(chinwag_stream::list_audio_apps()));
+        });
+    }
+
+    fn on_audio_apps(&mut self, res: Result<Vec<AudioApp>, String>) {
+        let Some(p) = self.audio_picker.as_mut() else { return };
+        p.loading = false;
+        match res {
+            Ok(apps) => {
+                let current = p.items.get(p.selected).map(|(c, _)| c.clone());
+                // Replace a remembered app with the live entry, if it's playing.
+                p.items.retain(|(c, _)| !matches!(c, AudioChoice::App(_)));
+                for app in apps {
+                    let detail = if app.streams > 1 {
+                        format!("only this app's sound ({} streams)", app.streams)
+                    } else {
+                        "only this app's sound".to_string()
+                    };
+                    p.items.push((AudioChoice::App(app.name), detail));
+                }
+                if let Some(AudioChoice::App(name)) = &current
+                    && !p.items.iter().any(|(c, _)| Some(c) == current.as_ref())
+                {
+                    p.items.push((AudioChoice::App(name.clone()), format!("{name} (not playing right now)")));
+                }
+                p.selected = current.and_then(|c| p.items.iter().position(|(x, _)| *x == c)).unwrap_or(0);
+            }
+            Err(e) => p.error = Some(format!("Can't list apps: {e}")),
+        }
+    }
+
+    fn on_audio_picker_key(&mut self, k: KeyEvent) {
+        let Some(p) = self.audio_picker.as_mut() else { return };
+        let n = p.items.len().max(1);
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.audio_picker = None;
+                self.info("Screen sharing cancelled");
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => p.selected = (p.selected + n - 1) % n,
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => p.selected = (p.selected + 1) % n,
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let choice = p.items.get(p.selected).map(|(c, _)| c.clone()).unwrap_or(AudioChoice::None);
+                self.audio_picker = None;
+                self.last_audio = choice.clone();
+                self.start_share(choice);
+            }
+            _ => {}
+        }
+    }
+
+    /// Starts sharing: the test pattern, or the desktop's screen picker.
+    fn start_share(&mut self, audio: AudioChoice) {
+        if !self.voice.as_ref().is_some_and(|c| c.phase == VoicePhase::Connected) {
+            self.error("You left voice before the screen share started");
+            return;
+        }
+        self.share_audio = audio;
+        if Self::test_source() {
             let settings = StreamSettings::default();
             self.begin_stream(Box::new(TestPattern::new(settings.max_width, settings.max_height)), "test pattern");
             return;
@@ -1322,10 +1465,29 @@ impl App {
         }
     }
 
+    /// Opens the chosen sound source. Failing that, the picture goes alone.
+    fn open_audio(&mut self, choice: &AudioChoice) -> Option<Box<dyn AudioSource>> {
+        let target = match choice {
+            AudioChoice::None => return None,
+            AudioChoice::Tone => return Some(Box::new(TestTone::new())),
+            AudioChoice::Desktop => AudioTarget::Desktop,
+            AudioChoice::App(name) => AudioTarget::App(name.clone()),
+        };
+        match AudioCapture::start(target) {
+            Ok(c) => Some(Box::new(c)),
+            Err(e) => {
+                self.error(format!("Sharing without sound: {e}"));
+                None
+            }
+        }
+    }
+
     fn begin_stream(&mut self, source: Box<dyn FrameSource>, source_name: &'static str) {
-        let Some(call) = self.voice.as_ref() else { return };
+        let Some((guild, channel)) = self.voice.as_ref().map(|c| (c.guild, c.channel)) else { return };
         let Some(me) = self.client.store().my_id() else { return };
-        let (guild, channel) = (call.guild, call.channel);
+        let choice = std::mem::replace(&mut self.share_audio, AudioChoice::None);
+        let audio = self.open_audio(&choice);
+        let audio_name = audio.as_ref().and_then(|_| choice.short());
         let key = Client::stream_key(guild, channel, me);
         self.client.create_stream(guild, channel, &key);
         self.stream = Some(GoLive {
@@ -1334,6 +1496,8 @@ impl App {
             paused: false,
             viewers: 0,
             source_name,
+            audio_name,
+            audio,
             rtc_server_id: None,
             server: None,
             session: None,
@@ -1405,7 +1569,7 @@ impl App {
         let info = StreamInfo { rtc_server_id: rtc.0, user_id: me.0, session_id, endpoint, token, user_agent };
         let settings = StreamSettings::from_quality(&self.config.settings.stream.quality).unwrap_or_default();
         let Some(source) = s.source.take() else { return };
-        let (session, mut rx) = StreamSession::start(info, settings, source);
+        let (session, mut rx) = StreamSession::start(info, settings, source, s.audio.take());
         s.session = Some(session);
         let tx = self.tx.clone();
         tokio::spawn(async move {
@@ -1433,6 +1597,7 @@ impl App {
                 self.stop_stream();
                 self.info("Screen sharing stopped");
             }
+            StreamEvent::AudioProblem(p) => self.error(p),
             StreamEvent::Ended => {}
             StreamEvent::Failed(e) => {
                 self.stop_stream();

@@ -1,7 +1,7 @@
 //! The settings screen (press `,`): what each setting is called, how it is
 //! shown and how ←/→ change it. Drawing is in `ui.rs`, applying in `app.rs`.
 
-use crate::config::{Config, Key, THRESHOLD_RANGE};
+use crate::config::{Config, Key, STREAM_AUDIO, THRESHOLD_RANGE};
 use chinwag_voice::{DeviceInfo, MicTest};
 
 /// Stream qualities offered (a custom one from the file is kept too).
@@ -51,7 +51,7 @@ impl SettingsView {
 pub fn section(key: Key) -> &'static str {
     match key {
         Key::MicThreshold | Key::InputDevice | Key::OutputDevice | Key::JoinMuted | Key::AutoRejoin => "VOICE",
-        Key::StreamQuality => "SCREEN SHARE",
+        Key::StreamQuality | Key::StreamAudio => "SCREEN SHARE",
         Key::Notifications | Key::NotificationText => "NOTIFICATIONS",
     }
 }
@@ -64,6 +64,7 @@ pub fn label(key: Key) -> &'static str {
         Key::JoinMuted => "Join voice muted",
         Key::AutoRejoin => "Rejoin stuck calls",
         Key::StreamQuality => "Stream quality",
+        Key::StreamAudio => "Stream audio",
         Key::Notifications => "Desktop notifications",
         Key::NotificationText => "Show message text",
     }
@@ -86,6 +87,10 @@ pub fn help(key: Key) -> &'static str {
             "Resolution and frame rate for screen sharing. Above 720p30 needs Discord Nitro. Applies to the \
              next stream you start."
         }
+        Key::StreamAudio => {
+            "Sound to share along with your screen. Ask: choose when you press S (screen only, all desktop \
+             audio, or one app). All desktop audio leaves out the voice call itself."
+        }
         Key::Notifications => "Desktop notifications for DMs and mentions, except in the channel you're looking at.",
         Key::NotificationText => "Show the message text in notifications. Off: only who wrote and where.",
     }
@@ -104,6 +109,11 @@ pub fn value_text(cfg: &Config, view: &SettingsView, key: Key) -> String {
         Key::JoinMuted => on_off(s.voice.join_muted),
         Key::AutoRejoin => on_off(s.voice.auto_rejoin),
         Key::StreamQuality => s.stream.quality.clone(),
+        Key::StreamAudio => match s.stream.audio.as_str() {
+            "none" => "Screen only".into(),
+            "desktop" => "All desktop audio".into(),
+            _ => "Ask each time".into(),
+        },
         Key::Notifications => on_off(s.notifications.enabled),
         Key::NotificationText => on_off(s.notifications.show_text),
     }
@@ -156,6 +166,11 @@ pub fn adjust(cfg: &mut Config, view: &SettingsView, key: Key, step: i32) -> boo
             s.stream.quality = options[cycle(i, options.len(), step)].clone();
             true
         }
+        Key::StreamAudio => {
+            let i = STREAM_AUDIO.iter().position(|a| *a == s.stream.audio).unwrap_or(0);
+            s.stream.audio = STREAM_AUDIO[cycle(i, STREAM_AUDIO.len(), step)].to_string();
+            true
+        }
         Key::Notifications => {
             s.notifications.enabled = !s.notifications.enabled;
             true
@@ -206,6 +221,13 @@ mod tests {
         cfg.settings.stream.quality = "900p24".into();
         adjust(&mut cfg, &view, Key::StreamQuality, 1);
         assert_eq!(cfg.settings.stream.quality, "480p30");
+
+        assert_eq!(value_text(&cfg, &view, Key::StreamAudio), "Ask each time");
+        adjust(&mut cfg, &view, Key::StreamAudio, 1);
+        assert_eq!(cfg.settings.stream.audio, "none");
+        adjust(&mut cfg, &view, Key::StreamAudio, -1);
+        adjust(&mut cfg, &view, Key::StreamAudio, -1);
+        assert_eq!(value_text(&cfg, &view, Key::StreamAudio), "All desktop audio");
 
         adjust(&mut cfg, &view, Key::NotificationText, 1);
         assert_eq!(value_text(&cfg, &view, Key::NotificationText), "off");

@@ -1,6 +1,7 @@
 //! The sending thread: frames -> H.264 -> DAVE -> RTP -> UDP, plus a
 //! feedback thread that answers keyframe requests and retransmits lost packets.
 
+use crate::audio::{AudioSource, FRAME_SAMPLES};
 use crate::encoder::H264Encoder;
 use crate::rtp::{self, Feedback, Transport};
 use crate::source::FrameSource;
@@ -19,6 +20,7 @@ const SENDER_REPORT_EVERY: Duration = Duration::from_secs(5);
 pub(crate) struct MediaParams {
     pub socket: UdpSocket,
     pub secret: Vec<u8>,
+    pub audio_ssrc: u32,
     pub video_ssrc: u32,
     pub rtx_ssrc: u32,
     pub width: usize,
@@ -52,12 +54,13 @@ pub(crate) fn spawn(
     p: MediaParams,
     shared: Arc<Shared>,
     source: Box<dyn FrameSource>,
+    audio: Option<Box<dyn AudioSource>>,
     events: UnboundedSender<StreamEvent>,
 ) {
     std::thread::Builder::new()
         .name("chinwag-stream".into())
         .spawn(move || {
-            if let Err(e) = run(p, shared.clone(), source, &events) {
+            if let Err(e) = run(p, shared.clone(), source, audio, &events) {
                 tracing::warn!("stream sender stopped: {e}");
                 let _ = events.send(StreamEvent::Failed(e));
             }
@@ -70,6 +73,7 @@ fn run(
     p: MediaParams,
     shared: Arc<Shared>,
     mut source: Box<dyn FrameSource>,
+    audio: Option<Box<dyn AudioSource>>,
     events: &UnboundedSender<StreamEvent>,
 ) -> Result<(), String> {
     let transport =
@@ -77,6 +81,19 @@ fn run(
     let history = Arc::new(Mutex::new(History { packets: VecDeque::with_capacity(HISTORY) }));
     let socket = Arc::new(p.socket);
     spawn_feedback(socket.clone(), transport.clone(), history.clone(), shared.clone(), p.video_ssrc, p.rtx_ssrc);
+    if let Some(audio) = audio {
+        let (socket, transport, shared, ev) = (socket.clone(), transport.clone(), shared.clone(), events.clone());
+        let ssrc = p.audio_ssrc;
+        let spawned = std::thread::Builder::new().name("chinwag-stream-opus".into()).spawn(move || {
+            if let Err(e) = run_audio(&socket, &transport, &shared, audio, ssrc, &ev) {
+                tracing::warn!("stream audio stopped: {e}");
+                let _ = ev.send(StreamEvent::AudioProblem(format!("Stream audio stopped: {e}")));
+            }
+        });
+        if let Err(e) = spawned {
+            let _ = events.send(StreamEvent::AudioProblem(format!("Stream audio unavailable: {e}")));
+        }
+    }
 
     let mut encoder = H264Encoder::new(p.width, p.height, p.fps, p.bitrate)?;
     let interval = Duration::from_secs_f64(1.0 / p.fps.max(1) as f64);
@@ -161,6 +178,95 @@ fn run(
             last_report = Instant::now();
             let (header, body) = rtp::sender_report(p.video_ssrc, ts, packets, octets);
             let sr = lock(&transport).seal(&header, &body);
+            let _ = socket.send(&sr);
+        }
+    }
+    Ok(())
+}
+
+/// Opus bitrate for stream audio (stereo music and game sound).
+const AUDIO_BITRATE: i32 = 128_000;
+const FRAME: Duration = Duration::from_millis(20);
+/// Silence frames sent when audio stops, so receivers end it cleanly.
+const SILENCE_FRAMES: u32 = 5;
+
+/// Sends stream audio: every 20 ms one frame -> Opus -> DAVE -> RTP -> UDP.
+/// Nothing is sent while there's no audio (after a few silence frames).
+fn run_audio(
+    socket: &UdpSocket,
+    transport: &Mutex<Transport>,
+    shared: &Shared,
+    mut source: Box<dyn AudioSource>,
+    ssrc: u32,
+    events: &UnboundedSender<StreamEvent>,
+) -> Result<(), String> {
+    let mut encoder = opus2::Encoder::new(crate::audio::RATE, opus2::Channels::Stereo, opus2::Application::Audio)
+        .map_err(|e| format!("Opus encoder: {e}"))?;
+    encoder.set_bitrate(opus2::Bitrate::Bits(AUDIO_BITRATE)).map_err(|e| format!("Opus bitrate: {e}"))?;
+    let mut pcm = vec![0f32; FRAME_SAMPLES];
+    let mut opus = vec![0u8; 4000];
+    let mut seq = random_u32() as u16;
+    let mut ts = random_u32();
+    let mut next = Instant::now();
+    let mut silence_left = 0u32;
+    let (mut packets, mut octets) = (0u32, 0u32);
+    let mut last_report = Instant::now();
+    let mut reported_problem = false;
+
+    while !shared.stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        } else if now - next > FRAME * 5 {
+            next = now;
+        }
+        next += FRAME;
+        ts = ts.wrapping_add(960);
+
+        if !reported_problem && let Some(p) = source.problem() {
+            reported_problem = true;
+            let _ = events.send(StreamEvent::AudioProblem(p));
+        }
+        let have = source.read(&mut pcm) && !shared.paused.load(Ordering::Relaxed);
+        let frame: Vec<u8> = if have {
+            silence_left = SILENCE_FRAMES;
+            let n = encoder.encode_float(&pcm, &mut opus).map_err(|e| format!("Opus: {e}"))?;
+            opus[..n].to_vec()
+        } else if silence_left > 0 {
+            silence_left -= 1;
+            rtp::OPUS_SILENCE.to_vec()
+        } else {
+            continue;
+        };
+        // DAVE, as for video: nothing goes out unencrypted while E2EE is on.
+        let payload = {
+            let mut dave = lock(&shared.dave);
+            if dave.version == 0 {
+                frame
+            } else {
+                match dave.session.as_mut() {
+                    Some(s) if s.is_ready() => match s.encrypt(MediaType::AUDIO, Codec::OPUS, &frame) {
+                        Ok(c) => c.into_owned(),
+                        Err(e) => {
+                            tracing::debug!("DAVE audio encryption failed: {e:?}");
+                            continue;
+                        }
+                    },
+                    _ => continue,
+                }
+            }
+        };
+        seq = seq.wrapping_add(1);
+        let packet = rtp::audio_packet(&mut lock(transport), seq, ts, ssrc, &payload);
+        if let Err(e) = socket.send(&packet) {
+            tracing::debug!("audio send failed: {e}");
+        }
+        packets = packets.wrapping_add(1);
+        octets = octets.wrapping_add(payload.len() as u32);
+        if last_report.elapsed() >= SENDER_REPORT_EVERY {
+            last_report = Instant::now();
+            let (header, body) = rtp::sender_report(ssrc, ts, packets, octets);
+            let sr = lock(transport).seal(&header, &body);
             let _ = socket.send(&sr);
         }
     }

@@ -2,6 +2,7 @@
 //! heartbeats and DAVE (MLS) group management. Video itself is sent by the
 //! media thread once the session is described.
 
+use crate::audio::AudioSource;
 use crate::media::{self, MediaParams};
 use crate::rtp;
 use crate::source::{FrameSource, fit_size};
@@ -38,10 +39,11 @@ pub(crate) async fn run(
     settings: StreamSettings,
     shared: Arc<Shared>,
     source: Box<dyn FrameSource>,
+    audio: Option<Box<dyn AudioSource>>,
     events: UnboundedSender<StreamEvent>,
     mut cmds: UnboundedReceiver<Command>,
 ) {
-    let result = session(&info, settings, &shared, source, &events, &mut cmds).await;
+    let result = session(&info, settings, &shared, source, audio, &events, &mut cmds).await;
     shared.stop.store(true, Ordering::Relaxed);
     match result {
         Ok(()) => {
@@ -68,6 +70,11 @@ fn video_state(r: &Ready, active: bool, w: usize, h: usize, s: &StreamSettings) 
     }})
 }
 
+/// Speaking state for the stream's audio SSRC (SOUNDSHARE while audio is on).
+fn speaking(r: &Ready, on: bool) -> Value {
+    json!({ "op": 5, "d": { "speaking": if on { rtp::SOUNDSHARE } else { 0 }, "delay": 0, "ssrc": r.audio_ssrc } })
+}
+
 fn cleared_video(r: &Ready) -> Value {
     json!({ "op": 12, "d": { "audio_ssrc": r.audio_ssrc, "video_ssrc": 0, "rtx_ssrc": 0, "streams": [] } })
 }
@@ -77,9 +84,12 @@ async fn session(
     settings: StreamSettings,
     shared: &Arc<Shared>,
     source: Box<dyn FrameSource>,
+    audio: Option<Box<dyn AudioSource>>,
     events: &UnboundedSender<StreamEvent>,
     cmds: &mut UnboundedReceiver<Command>,
 ) -> Result<(), String> {
+    let has_audio = audio.is_some();
+    let mut audio = audio;
     let host = info.endpoint.trim_start_matches("wss://").trim_end_matches('/');
     let mut req = format!("wss://{host}/?v=8").into_client_request().map_err(|e| e.to_string())?;
     req.headers_mut().insert("Origin", HeaderValue::from_static("https://discord.com"));
@@ -191,15 +201,18 @@ async fn session(
                                     reinit_dave(&mut dave, info.user_id, dave_channel, &mut out);
                                 }
                                 out.push(Out::Json(video_state(r, true, width, height, &settings)));
+                                if has_audio {
+                                    out.push(Out::Json(speaking(r, true)));
+                                }
                                 if !started {
                                     started = true;
                                     let socket = udp.take().ok_or("UDP socket missing")?;
                                     let params = MediaParams {
-                                        socket, secret, video_ssrc: r.video_ssrc, rtx_ssrc: r.rtx_ssrc,
+                                        socket, secret, audio_ssrc: r.audio_ssrc, video_ssrc: r.video_ssrc, rtx_ssrc: r.rtx_ssrc,
                                         width, height, fps: settings.fps, bitrate: settings.bitrate_bps,
                                     };
                                     let src = source.take().ok_or("frame source missing")?;
-                                    media::spawn(params, shared.clone(), src, events.clone());
+                                    media::spawn(params, shared.clone(), src, audio.take(), events.clone());
                                     let _ = events.send(StreamEvent::Connected { width, height });
                                 }
                             }
@@ -280,6 +293,9 @@ async fn session(
                     }
                     if let Some(r) = ready.as_ref() {
                         out.push(Out::Json(video_state(r, !p, width, height, &settings)));
+                        if has_audio {
+                            out.push(Out::Json(speaking(r, !p)));
+                        }
                     }
                 }
                 None | Some(Command::Stop) => {

@@ -693,6 +693,7 @@ dependencies = [
  "davey",
  "futures-util",
  "openh264",
+ "opus2",
  "pipewire",
  "serde_json",
  "thiserror 2.0.21",

@@ -32,8 +32,10 @@ Alpha. What works:
   your browser.
 - Automatic reconnect and session resume.
 - **Screen sharing (Go Live, new, alpha):** press `S` in a voice channel,
+  choose what viewers should hear (nothing, all desktop audio, or one app),
   pick a screen or window in your desktop's sharing dialog, and you're live.
-  `P` pauses, `S` stops. Video is H.264 (encoded on the CPU with OpenH264)
+  `P` pauses, `S` stops. Sound is captured through PipeWire; "all desktop
+  audio" leaves out the voice call itself, so nobody hears it twice. Video is H.264 (encoded on the CPU with OpenH264)
   and end-to-end encrypted with DAVE. Default quality is 720p30 (Discord's
   limit without Nitro); choose more in the settings.
 - **Quick switcher (Ctrl+K):** jump to any channel, DM or server by typing
@@ -52,7 +54,7 @@ Alpha. What works:
   and speakers, joining voice muted, stream quality and notifications. See
   [Settings](#settings).
 
-Not yet: watching other people's streams, stream audio, DM calls, camera,
+Not yet: watching other people's streams, DM calls, camera,
 captcha prompts, threads and forum channels, member list,
 reactions, image previews, server folders.
 
@@ -140,6 +142,7 @@ auto_rejoin = true       # rejoin when someone's audio stops arriving
 
 [stream]
 quality = "720p30"       # 480p30 … 1440p60; above 720p30 needs Nitro
+audio = "ask"            # ask, none, or desktop (sound shared with the screen)
 
 [notifications]
 enabled = true

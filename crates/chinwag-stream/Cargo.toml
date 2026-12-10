@@ -18,6 +18,8 @@ aws-lc-rs = "1.19"
 davey = "0.1.5"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 openh264 = "0.9"
+# Same Opus binding songbird uses (chinwag-voice), so no second libopus.
+opus2 = "0.4"
 pipewire = { version = "0.10", optional = true }
 serde_json = "1.0.157"
 thiserror = "2.0.21"

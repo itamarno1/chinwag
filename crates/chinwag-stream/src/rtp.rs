@@ -17,6 +17,23 @@ pub const MAX_PAYLOAD: usize = 1100;
 pub const VIDEO_EXTENSIONS: [u8; 4] = [0x62, 0x00, 0x00, 0x0A];
 const EXTENSION_WORDS: u16 = (VIDEO_EXTENSIONS.len() / 4) as u16;
 
+/// Speaking flag for stream audio ("context audio for video").
+pub const SOUNDSHARE: u8 = 1 << 1;
+
+/// One-byte RTP header extensions on stream audio packets: Discord's
+/// speaking extension (ID 9) saying SOUNDSHARE (bit 0x04 in its encoding),
+/// padded to a word.
+pub const AUDIO_EXTENSIONS: [u8; 4] = [0x90, speaking_extension(SOUNDSHARE), 0x00, 0x00];
+
+/// Converts gateway speaking flags to the speaking extension byte:
+/// VOICE and SOUNDSHARE move up one bit, PRIORITY moves to bit 0.
+pub const fn speaking_extension(flags: u8) -> u8 {
+    ((flags & 0x03) << 1) | ((flags & 0x04) >> 2)
+}
+
+/// Opus "silence" frame, sent a few times when audio stops.
+pub const OPUS_SILENCE: [u8; 3] = [0xF8, 0xFF, 0xFE];
+
 const TAG_LEN: usize = 16;
 const NONCE_LEN: usize = 4;
 
@@ -94,6 +111,15 @@ pub fn video_packet(t: &mut Transport, marker: bool, seq: u16, ts: u32, ssrc: u3
     let mut plain = Vec::with_capacity(VIDEO_EXTENSIONS.len() + payload.len());
     plain.extend_from_slice(&VIDEO_EXTENSIONS);
     plain.extend_from_slice(payload);
+    t.seal(&header, &plain)
+}
+
+/// Builds an encrypted Opus RTP packet for the stream's audio SSRC.
+pub fn audio_packet(t: &mut Transport, seq: u16, ts: u32, ssrc: u32, opus: &[u8]) -> Vec<u8> {
+    let header = rtp_header(OPUS_PT, false, seq, ts, ssrc);
+    let mut plain = Vec::with_capacity(AUDIO_EXTENSIONS.len() + opus.len());
+    plain.extend_from_slice(&AUDIO_EXTENSIONS);
+    plain.extend_from_slice(opus);
     t.seal(&header, &plain)
 }
 
@@ -290,6 +316,21 @@ mod tests {
         let mut bad = pkt.clone();
         bad[3] ^= 1;
         assert!(rx.open(&bad, 16).is_none());
+    }
+
+    #[test]
+    fn audio_packet_layout() {
+        assert_eq!(speaking_extension(1), 0x02);
+        assert_eq!(speaking_extension(SOUNDSHARE), 0x04);
+        assert_eq!(speaking_extension(1 | 4), 0x03);
+        let key = [3u8; 32];
+        let mut tx = Transport::new(&key, 0).unwrap();
+        let rx = Transport::new(&key, 0).unwrap();
+        let pkt = audio_packet(&mut tx, 5, 960, 77, &OPUS_SILENCE);
+        assert_eq!(&pkt[..2], &[0x90, OPUS_PT]);
+        let plain = rx.open(&pkt, 16).unwrap();
+        assert_eq!(&plain[16..20], &[0x90, 0x04, 0, 0]);
+        assert_eq!(&plain[20..], &OPUS_SILENCE);
     }
 
     #[test]

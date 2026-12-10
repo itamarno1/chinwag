@@ -42,7 +42,12 @@ pub struct VoiceConfig {
 pub struct StreamConfig {
     /// Screen share quality, e.g. `720p30`.
     pub quality: String,
+    /// Audio to share with the screen: `ask`, `none` or `desktop`.
+    pub audio: String,
 }
+
+/// Values for `stream.audio`.
+pub const STREAM_AUDIO: [&str; 3] = ["ask", "none", "desktop"];
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
@@ -66,7 +71,7 @@ impl Default for VoiceConfig {
 
 impl Default for StreamConfig {
     fn default() -> Self {
-        Self { quality: "720p30".into() }
+        Self { quality: "720p30".into(), audio: "ask".into() }
     }
 }
 
@@ -85,18 +90,20 @@ pub enum Key {
     JoinMuted,
     AutoRejoin,
     StreamQuality,
+    StreamAudio,
     Notifications,
     NotificationText,
 }
 
 impl Key {
-    pub const ALL: [Key; 8] = [
+    pub const ALL: [Key; 9] = [
         Key::MicThreshold,
         Key::InputDevice,
         Key::OutputDevice,
         Key::JoinMuted,
         Key::AutoRejoin,
         Key::StreamQuality,
+        Key::StreamAudio,
         Key::Notifications,
         Key::NotificationText,
     ];
@@ -109,6 +116,7 @@ impl Key {
             Key::JoinMuted => ("voice", "join_muted"),
             Key::AutoRejoin => ("voice", "auto_rejoin"),
             Key::StreamQuality => ("stream", "quality"),
+            Key::StreamAudio => ("stream", "audio"),
             Key::Notifications => ("notifications", "enabled"),
             Key::NotificationText => ("notifications", "show_text"),
         }
@@ -142,6 +150,9 @@ auto_rejoin = true
 # Screen share quality: 480p30, 720p30 (the limit without Nitro), 720p60,
 # 1080p30, 1080p60, 1440p60.
 quality = "720p30"
+# Audio to share with the screen: "ask" (choose each time), "none", or
+# "desktop" (everything you hear except the voice call).
+audio = "ask"
 
 [notifications]
 # Desktop notifications for DMs and mentions.
@@ -293,6 +304,11 @@ fn parse(text: &str) -> Result<(Settings, Vec<String>), String> {
         warnings.push(format!("stream.quality \"{q}\" is not a quality like 720p30; using 720p30"));
         *q = StreamConfig::default().quality;
     }
+    let a = &mut settings.stream.audio;
+    if !STREAM_AUDIO.contains(&a.as_str()) {
+        warnings.push(format!("stream.audio \"{a}\" must be ask, none or desktop; using ask"));
+        *a = StreamConfig::default().audio;
+    }
     Ok((settings, warnings))
 }
 
@@ -312,6 +328,7 @@ fn set_key(doc: &mut DocumentMut, key: Key, s: &Settings) {
         Key::JoinMuted => Some(value(s.voice.join_muted)),
         Key::AutoRejoin => Some(value(s.voice.auto_rejoin)),
         Key::StreamQuality => Some(value(s.stream.quality.clone())),
+        Key::StreamAudio => Some(value(s.stream.audio.clone())),
         Key::Notifications => Some(value(s.notifications.enabled)),
         Key::NotificationText => Some(value(s.notifications.show_text)),
     };

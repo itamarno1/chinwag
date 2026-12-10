@@ -1,7 +1,8 @@
 //! Drawing. Reads the store under a short-lived lock and renders the panes.
 
 use crate::app::{
-    App, Compose, Conn, EntryKind, Focus, StreamPhase, SwitchKind, Switcher, VoicePhase, display_path, entries_for,
+    App, AudioPicker, Compose, Conn, EntryKind, Focus, StreamPhase, SwitchKind, Switcher, VoicePhase, display_path,
+    entries_for,
 };
 use crate::config::Key;
 use crate::render::{self, Ctx, dim};
@@ -36,6 +37,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     if app.settings.is_some() {
         draw_settings(f, app, area);
+    }
+    if let Some(p) = &app.audio_picker {
+        draw_audio_picker(f, p, area);
     }
     if app.show_help {
         draw_help(f, area);
@@ -279,6 +283,50 @@ fn draw_settings(f: &mut Frame, app: &App, area: Rect) {
     let sel_line = lines.iter().position(|l| l.spans.first().is_some_and(|s| s.content == " › ")).unwrap_or(0);
     let scroll = (sel_line + 2).saturating_sub(inner_h);
     f.render_widget(Paragraph::new(lines).block(block).scroll((scroll as u16, 0)), rect);
+}
+
+fn draw_audio_picker(f: &mut Frame, p: &AudioPicker, area: Rect) {
+    let w = 64.min(area.width.saturating_sub(2));
+    let inner_w = w.saturating_sub(2) as usize;
+    let mut lines: Vec<Line> = vec![Line::from(Span::styled(" What should viewers hear?", dim())), Line::raw("")];
+    for (i, (choice, detail)) in p.items.iter().enumerate() {
+        let sel = i == p.selected;
+        let label = choice.label();
+        let mut line = Line::from(vec![
+            Span::styled(if sel { " › " } else { "   " }, Style::new().fg(Color::Cyan)),
+            Span::styled(
+                label.clone(),
+                if sel {
+                    Style::new().fg(Color::White).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(Color::Gray)
+                },
+            ),
+            Span::styled(truncate(&format!("  {detail}"), inner_w.saturating_sub(label.width() + 3)), dim()),
+        ]);
+        if sel {
+            let used: usize = line.spans.iter().map(|s| s.content.width()).sum();
+            line.spans.push(Span::raw(" ".repeat(inner_w.saturating_sub(used))));
+            line.style = Style::new().bg(SELECTED_BG);
+        }
+        lines.push(line);
+    }
+    if p.loading {
+        lines.push(Line::from(Span::styled("   Looking for apps playing audio…", dim())));
+    }
+    if let Some(e) = &p.error {
+        lines.push(Line::from(Span::styled(format!(" {}", truncate(e, inner_w - 1)), Style::new().fg(Color::Red))));
+    }
+    let h = (lines.len() as u16 + 2).min(area.height);
+    let [v] = Layout::vertical([Constraint::Length(h)]).flex(Flex::Center).areas(area);
+    let [rect] = Layout::horizontal([Constraint::Length(w)]).flex(Flex::Center).areas(v);
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(Color::Cyan))
+        .title(" Share your screen ")
+        .title_bottom(Line::from(Span::styled(" ↑↓ choose · Enter share · Esc cancel ", dim())));
+    f.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
 /// Word-wraps plain text to `width` columns.
@@ -712,6 +760,10 @@ fn draw_status(f: &mut Frame, app: &App, st: &Store, area: Rect) {
                 Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
             ),
         };
+        let text = match &s.audio_name {
+            Some(a) => text.replacen(" (S to stop)", &format!(" · 🔊 {a} (S to stop)"), 1),
+            None => text,
+        };
         left.push(Span::styled(text, style));
     }
     if app.confirm_delete.is_some() {
@@ -764,7 +816,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("Enter on 🔊 channel", "join voice (and open its chat)"),
         ("m / D", "mute / deafen"),
         ("X", "leave voice"),
-        ("S", "share your screen (Go Live) / stop"),
+        ("S", "share your screen (Go Live, with sound) / stop"),
         ("P", "pause / resume the stream"),
         ("", ""),
         ("q, Ctrl+C", "quit"),
@@ -924,6 +976,29 @@ mod tests {
         app.settings.as_mut().unwrap().selected = Key::ALL.len() - 1;
         let s = screen(&mut app, 50, 10);
         assert!(s.contains("› Show message text"), "{s}");
+    }
+
+    #[tokio::test]
+    async fn renders_audio_picker() {
+        use crate::app::AudioChoice;
+        let mut app = app();
+        app.audio_picker = Some(AudioPicker {
+            items: vec![
+                (AudioChoice::None, "no sound".into()),
+                (AudioChoice::Desktop, "everything you hear, except this call".into()),
+                (AudioChoice::App("Firefox".into()), "only this app's sound".into()),
+            ],
+            selected: 2,
+            loading: true,
+            error: None,
+        });
+        let s = screen(&mut app, 100, 30);
+        println!("{s}");
+        assert!(s.contains("Share your screen"));
+        assert!(s.contains("Screen only  no sound"));
+        assert!(s.contains("Screen + all desktop audio"));
+        assert!(s.contains("› Screen + Firefox"));
+        assert!(s.contains("Looking for apps playing audio"));
     }
 
     #[test]

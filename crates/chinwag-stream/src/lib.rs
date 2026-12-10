@@ -5,6 +5,9 @@
 //! stream's own voice-gateway connection, negotiates DAVE end-to-end
 //! encryption and sends H.264 video from a [`FrameSource`].
 
+pub mod audio;
+#[cfg(feature = "capture")]
+pub mod audio_capture;
 #[cfg(feature = "capture")]
 pub mod capture;
 mod encoder;
@@ -13,6 +16,9 @@ mod media;
 pub mod rtp;
 pub mod source;
 
+pub use audio::{AudioSource, TestTone};
+#[cfg(feature = "capture")]
+pub use audio_capture::{AudioApp, AudioCapture, AudioTarget, list_audio_apps};
 #[cfg(feature = "capture")]
 pub use capture::{CaptureError, ScreenCapture};
 pub use source::{Frame, FrameSource, TestPattern};
@@ -74,6 +80,8 @@ pub enum StreamEvent {
     Live,
     /// The screen share was stopped from the desktop (or the source ended).
     SourceEnded,
+    /// Stream audio has a problem; the picture continues.
+    AudioProblem(String),
     Ended,
     Failed(String),
 }
@@ -116,6 +124,7 @@ impl StreamSession {
         info: StreamInfo,
         settings: StreamSettings,
         source: Box<dyn FrameSource>,
+        audio: Option<Box<dyn AudioSource>>,
     ) -> (StreamSession, mpsc::UnboundedReceiver<StreamEvent>) {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
@@ -126,7 +135,7 @@ impl StreamSession {
         });
         let (etx, erx) = mpsc::unbounded_channel();
         let (ctx, crx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(gateway::run(info, settings, shared.clone(), source, etx, crx));
+        let task = tokio::spawn(gateway::run(info, settings, shared.clone(), source, audio, etx, crx));
         (StreamSession { shared, cmds: ctx, _task: task }, erx)
     }
 
