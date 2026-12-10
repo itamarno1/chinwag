@@ -15,6 +15,11 @@ pub trait FrameSource: Send + 'static {
     /// down to fit the stream's maximum resolution.
     fn size(&self) -> (usize, usize);
     fn frame(&mut self) -> Option<Frame>;
+    /// True once the source has stopped for good (e.g. sharing was ended
+    /// from the desktop's own controls).
+    fn ended(&self) -> bool {
+        false
+    }
 }
 
 /// A moving test pattern: colour bars, a bouncing square and a progress bar,

@@ -97,6 +97,10 @@ fn run(
             next = now; // we fell behind; don't try to catch up
         }
         next += interval;
+        if source.ended() {
+            let _ = events.send(StreamEvent::SourceEnded);
+            break;
+        }
         if shared.paused.load(Ordering::Relaxed) {
             continue;
         }

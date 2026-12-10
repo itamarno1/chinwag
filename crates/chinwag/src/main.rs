@@ -32,6 +32,8 @@ ENVIRONMENT:
     CHINWAG_TOKEN          use this token instead of the keyring (not saved)
     CHINWAG_BUILD_NUMBER   override the Discord client build number
     CHINWAG_NOTIFICATIONS  set to 0 to turn off desktop notifications
+    CHINWAG_STREAM_QUALITY screen share quality, e.g. 720p30 (default), 1080p60
+    CHINWAG_STREAM_SOURCE  set to test to stream a test pattern instead
     RUST_LOG               log filter, e.g. chinwag=debug (default: info)
 
 Logs are written to ~/.local/state/chinwag/chinwag.log.

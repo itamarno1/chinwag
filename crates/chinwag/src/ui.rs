@@ -525,9 +525,13 @@ fn draw_status(f: &mut Frame, app: &App, st: &Store, area: Rect) {
         left.push(Span::styled(mic, mic_style));
         left.push(Span::styled(" (m/D/X)", dim()));
     }
-    if let Some(s) = &app.stream {
+    if app.stream.as_ref().is_some_and(|s| s.paused) {
+        left.push(Span::styled("  │ ⏸ stream paused (P to resume)", Style::new().fg(Color::Yellow)));
+    } else if let Some(s) = &app.stream {
         let (text, style) = match s.phase {
-            StreamPhase::Requested => ("  │ starting stream…".to_string(), Style::new().fg(Color::Yellow)),
+            StreamPhase::Requested => {
+                (format!("  │ starting stream ({})…", s.source_name), Style::new().fg(Color::Yellow))
+            }
             // With E2EE, video only flows once someone joins the encryption group.
             StreamPhase::Starting => {
                 ("  │ 🔴 LIVE · waiting for viewers (S to stop)".to_string(), Style::new().fg(Color::Red))
@@ -588,7 +592,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("Enter on 🔊 channel", "join voice (and open its chat)"),
         ("m / D", "mute / deafen"),
         ("X", "leave voice"),
-        ("S", "start / stop streaming (Go Live)"),
+        ("S", "share your screen (Go Live) / stop"),
+        ("P", "pause / resume the stream"),
         ("", ""),
         ("q, Ctrl+C", "quit"),
     ];

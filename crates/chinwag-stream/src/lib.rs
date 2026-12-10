@@ -5,12 +5,16 @@
 //! stream's own voice-gateway connection, negotiates DAVE end-to-end
 //! encryption and sends H.264 video from a [`FrameSource`].
 
+#[cfg(feature = "capture")]
+pub mod capture;
 mod encoder;
 mod gateway;
 mod media;
 pub mod rtp;
 pub mod source;
 
+#[cfg(feature = "capture")]
+pub use capture::{CaptureError, ScreenCapture};
 pub use source::{Frame, FrameSource, TestPattern};
 
 use std::collections::{HashMap, HashSet};
@@ -39,6 +43,19 @@ pub struct StreamSettings {
     pub bitrate_bps: u32,
 }
 
+impl StreamSettings {
+    /// Parses a quality like `720p30`, `1080p60` or `480p` (30 fps).
+    /// Width follows a 16:9 frame; bitrate scales with pixels per second.
+    pub fn from_quality(q: &str) -> Option<Self> {
+        let (h, fps) = q.trim().to_lowercase().split_once('p').map(|(h, f)| (h.to_string(), f.to_string()))?;
+        let height: usize = h.parse().ok().filter(|h| (144..=2160).contains(h))?;
+        let fps: u32 = if fps.is_empty() { 30 } else { fps.parse().ok().filter(|f| (1..=60).contains(f))? };
+        let width = (height * 16 / 9) & !1;
+        let bitrate = ((width * height) as f64 * fps as f64 * 0.09).clamp(500_000.0, 8_000_000.0) as u32;
+        Some(Self { max_width: width, max_height: height, fps, bitrate_bps: bitrate })
+    }
+}
+
 impl Default for StreamSettings {
     /// 720p30, Discord's limit without Nitro.
     fn default() -> Self {
@@ -55,6 +72,8 @@ pub enum StreamEvent {
     },
     /// The first video frame was sent.
     Live,
+    /// The screen share was stopped from the desktop (or the source ended).
+    SourceEnded,
     Ended,
     Failed(String),
 }
@@ -124,5 +143,21 @@ impl Drop for StreamSession {
     fn drop(&mut self) {
         let _ = self.cmds.send(Command::Stop);
         self.shared.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StreamSettings;
+
+    #[test]
+    fn quality_strings() {
+        let q = StreamSettings::from_quality("1080p60").unwrap();
+        assert_eq!((q.max_width, q.max_height, q.fps), (1920, 1080, 60));
+        let d = StreamSettings::from_quality("720p").unwrap();
+        assert_eq!((d.max_width, d.max_height, d.fps), (1280, 720, 30));
+        assert!((2_000_000..3_000_000).contains(&d.bitrate_bps));
+        assert!(StreamSettings::from_quality("banana").is_none());
+        assert!(StreamSettings::from_quality("720p999").is_none());
     }
 }

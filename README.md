@@ -31,6 +31,11 @@ Alpha. What works:
 - Attachments and embeds as text; `o` opens a message's link or attachment in
   your browser.
 - Automatic reconnect and session resume.
+- **Screen sharing (Go Live, new, alpha):** press `S` in a voice channel,
+  pick a screen or window in your desktop's sharing dialog, and you're live.
+  `P` pauses, `S` stops. Video is H.264 (encoded on the CPU with OpenH264)
+  and end-to-end encrypted with DAVE. Default quality is 720p30 (Discord's
+  limit without Nitro); set `CHINWAG_STREAM_QUALITY=1080p60` for more.
 - **Quick switcher (Ctrl+K):** jump to any channel, DM or server by typing
   part of its name. Start with `@`, `#` or `*` to search only DMs,
   channels or servers.
@@ -42,7 +47,8 @@ Alpha. What works:
   end-to-end encrypted with Discord's DAVE protocol. You transmit when your
   mic picks up speech (voice activity); headphones avoid echo.
 
-Not yet: DM calls, video and screen share, captcha prompts, threads and forum channels, member list,
+Not yet: watching other people's streams, stream audio, DM calls, camera,
+captcha prompts, threads and forum channels, member list,
 reactions, image previews, desktop notifications, server folders.
 
 ## Install
@@ -51,11 +57,11 @@ Download the latest build from
 [Releases](https://github.com/itamarno1/chinwag/releases), extract it and run
 `./chinwag`.
 
-chinwag uses the system's `libopus` and ALSA (`libasound`, which PipeWire
-and PulseAudio provide on most desktops).
+chinwag uses the system's `libopus`, ALSA (`libasound`, which PipeWire and
+PulseAudio provide on most desktops) and `libpipewire` (screen sharing).
 
-Or build it yourself (Rust 1.89 or newer, plus the `libopus` and `alsa-lib`
-development packages):
+Or build it yourself (Rust 1.89 or newer, plus the `libopus`, `alsa-lib` and
+`pipewire` development packages and `clang`):
 
 ```sh
 git clone https://github.com/itamarno1/chinwag
@@ -107,6 +113,7 @@ then not saved anywhere).
 | `Up` in an empty message box | Edit your last message |
 | `Enter` on a 🔊 channel | Join voice |
 | `m` / `D` / `X` | Mute / deafen / leave voice |
+| `S` / `P` | Share your screen (Go Live) or stop / pause |
 | `?` | Help |
 | `q`, `Ctrl+C` | Quit |
 
@@ -119,7 +126,7 @@ then not saved anywhere).
 
 ## How it works
 
-The workspace has three crates:
+The workspace has four crates:
 
 - `chinwag-core`: the Discord client library, with no UI code. It handles the
   gateway (zlib-stream, heartbeats, identify/resume, reconnects), the REST API,
@@ -129,6 +136,9 @@ The workspace has three crates:
   [songbird](https://github.com/serenity-rs/songbird) (voice gateway, UDP,
   encryption, DAVE via [davey](https://github.com/Snazzah/davey), Opus) with
   [cpal](https://github.com/RustAudio/cpal) for the microphone and speakers.
+- `chinwag-stream`: Go Live screen sharing: the stream's voice connection
+  with DAVE, H.264 encoding (OpenH264), RTP/RTCP with keyframe requests and
+  retransmissions, and capture through xdg-desktop-portal + PipeWire.
 - `chinwag`: the ratatui terminal UI.
 
 To Discord, chinwag looks like the web app in Chrome on Linux: it sends the

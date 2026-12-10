@@ -6,7 +6,9 @@ use anyhow::Result;
 use chinwag_core::model::{GoLiveStream, StreamDelete, StreamServer, VoiceServer, channel_type};
 use chinwag_core::store::{Store, Update};
 use chinwag_core::{Client, Event, Id};
-use chinwag_stream::{StreamEvent, StreamInfo, StreamSession, StreamSettings, TestPattern};
+use chinwag_stream::{
+    CaptureError, FrameSource, ScreenCapture, StreamEvent, StreamInfo, StreamSession, StreamSettings, TestPattern,
+};
 use chinwag_voice::{ConnectInfo, VoiceEvent, VoiceSession, VoiceSettings};
 use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
@@ -51,6 +53,8 @@ pub enum AppMsg {
     VoiceReady(u64, Result<VoiceSession, String>),
     Voice(u64, VoiceEvent),
     Stream(u64, StreamEvent),
+    /// The screen-share dialog finished.
+    Capture(Result<ScreenCapture, CaptureError>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,10 +70,15 @@ pub enum StreamPhase {
 pub struct GoLive {
     pub key: String,
     pub phase: StreamPhase,
+    pub paused: bool,
     pub viewers: usize,
+    /// "test pattern" or "screen".
+    pub source_name: &'static str,
     rtc_server_id: Option<Id>,
     server: Option<(String, String)>,
     session: Option<StreamSession>,
+    /// The picture source, handed to the session once it starts.
+    source: Option<Box<dyn FrameSource>>,
     seq: u64,
 }
 
@@ -195,6 +204,8 @@ pub struct App {
     pub term_focused: bool,
     pub voice: Option<VoiceCall>,
     pub stream: Option<GoLive>,
+    /// The screen-share dialog is open.
+    pub picking_screen: bool,
     pub voice_muted: bool,
     pub voice_deaf: bool,
     voice_seq: u64,
@@ -233,6 +244,7 @@ impl App {
             term_focused: true,
             voice: None,
             stream: None,
+            picking_screen: false,
             voice_muted: false,
             voice_deaf: false,
             voice_seq: 0,
@@ -386,6 +398,7 @@ impl App {
             AppMsg::VoiceReady(seq, res) => self.on_voice_ready(seq, res),
             AppMsg::Voice(seq, ev) => self.on_voice_event(seq, ev),
             AppMsg::Stream(seq, ev) => self.on_stream_event(seq, ev),
+            AppMsg::Capture(res) => self.on_capture(res),
             AppMsg::History(ch, res) => {
                 self.loading.remove(&ch);
                 match res {
@@ -504,6 +517,7 @@ impl App {
             KeyCode::Char('m') => self.toggle_mute(),
             KeyCode::Char('D') => self.toggle_deaf(),
             KeyCode::Char('S') => self.toggle_stream(),
+            KeyCode::Char('P') => self.toggle_stream_pause(),
             KeyCode::Char('X') => {
                 if self.voice.is_some() {
                     self.leave_voice();
@@ -1109,10 +1123,56 @@ impl App {
             self.info("Stopped streaming");
             return;
         }
-        let Some(call) = self.voice.as_ref().filter(|c| c.phase == VoicePhase::Connected) else {
+        if self.picking_screen {
+            self.info("Pick a screen or window in the dialog (or cancel it)");
+            return;
+        }
+        if !self.voice.as_ref().is_some_and(|c| c.phase == VoicePhase::Connected) {
             self.error("Join a voice channel first (and wait until it says connected)");
             return;
-        };
+        }
+        if std::env::var("CHINWAG_STREAM_SOURCE").as_deref() == Ok("test") {
+            let settings = StreamSettings::default();
+            self.begin_stream(Box::new(TestPattern::new(settings.max_width, settings.max_height)), "test pattern");
+            return;
+        }
+        // Ask the desktop which screen or window to share.
+        self.picking_screen = true;
+        self.info("Choose a screen or window to share…");
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(AppMsg::Capture(ScreenCapture::open().await));
+        });
+    }
+
+    fn toggle_stream_pause(&mut self) {
+        let Some(s) = self.stream.as_mut() else { return };
+        s.paused = !s.paused;
+        let paused = s.paused;
+        if let Some(session) = &s.session {
+            session.set_paused(paused);
+        }
+        self.client.set_stream_paused(&s.key, paused);
+        self.info(if paused { "Stream paused" } else { "Stream resumed" });
+    }
+
+    fn on_capture(&mut self, res: Result<ScreenCapture, CaptureError>) {
+        self.picking_screen = false;
+        match res {
+            Ok(capture) => {
+                if self.voice.as_ref().is_some_and(|c| c.phase == VoicePhase::Connected) {
+                    self.begin_stream(Box::new(capture), "screen");
+                } else {
+                    self.error("You left voice before the screen share started");
+                }
+            }
+            Err(CaptureError::Cancelled) => self.info("Screen sharing cancelled"),
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    fn begin_stream(&mut self, source: Box<dyn FrameSource>, source_name: &'static str) {
+        let Some(call) = self.voice.as_ref() else { return };
         let Some(me) = self.client.store().my_id() else { return };
         let (guild, channel) = (call.guild, call.channel);
         let key = Client::stream_key(guild, channel, me);
@@ -1120,13 +1180,16 @@ impl App {
         self.stream = Some(GoLive {
             key,
             phase: StreamPhase::Requested,
+            paused: false,
             viewers: 0,
+            source_name,
             rtc_server_id: None,
             server: None,
             session: None,
+            source: Some(source),
             seq: 0,
         });
-        self.info("Starting stream (test pattern)…");
+        self.info(format!("Starting stream ({source_name})…"));
     }
 
     pub fn stop_stream(&mut self) {
@@ -1149,9 +1212,12 @@ impl App {
 
     fn on_stream_server(&mut self, ss: StreamServer) {
         let Some(s) = self.stream.as_mut().filter(|s| s.key == ss.stream_key) else { return };
-        // A new (or no) server replaces the current connection.
-        s.session = None;
-        s.phase = StreamPhase::Requested;
+        if s.session.is_some() {
+            // The picture source already went to the old connection.
+            self.stop_stream();
+            self.error("Discord moved the stream to another server; press S to start again");
+            return;
+        }
         s.server = ss.endpoint.map(|e| (e, ss.token));
         self.stream_try_start();
     }
@@ -1174,7 +1240,7 @@ impl App {
         };
         let user_agent = self.client.http().props().user_agent.clone();
         let Some(s) = self.stream.as_mut() else { return };
-        if s.session.is_some() {
+        if s.session.is_some() || s.source.is_none() {
             return;
         }
         let (Some(rtc), Some((endpoint, token)), Some(me), Some(session_id)) =
@@ -1186,8 +1252,11 @@ impl App {
         s.seq = self.voice_seq;
         let seq = s.seq;
         let info = StreamInfo { rtc_server_id: rtc.0, user_id: me.0, session_id, endpoint, token, user_agent };
-        let settings = StreamSettings::default();
-        let source = Box::new(TestPattern::new(settings.max_width, settings.max_height));
+        let settings = std::env::var("CHINWAG_STREAM_QUALITY")
+            .ok()
+            .and_then(|q| StreamSettings::from_quality(&q))
+            .unwrap_or_default();
+        let Some(source) = s.source.take() else { return };
         let (session, mut rx) = StreamSession::start(info, settings, source);
         s.session = Some(session);
         let tx = self.tx.clone();
@@ -1209,7 +1278,12 @@ impl App {
             }
             StreamEvent::Live => {
                 s.phase = StreamPhase::Live;
-                self.info("You're live (test pattern)");
+                let msg = format!("You're live ({})", s.source_name);
+                self.info(msg);
+            }
+            StreamEvent::SourceEnded => {
+                self.stop_stream();
+                self.info("Screen sharing stopped");
             }
             StreamEvent::Ended => {}
             StreamEvent::Failed(e) => {
