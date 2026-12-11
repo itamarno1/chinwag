@@ -811,6 +811,7 @@ dependencies = [
  "aws-lc-rs",
  "davey",
  "futures-util",
+ "libloading",
  "openh264",
  "opus2",
  "pipewire",

@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use openh264::formats::YUVSource;
 use serde_json::{Value, json};
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -87,6 +87,22 @@ struct Ssrcs {
     audio: AtomicU32,
     video: AtomicU32,
     rtx: AtomicU32,
+    /// `CODEC_H264` or `CODEC_VP8`.
+    codec: AtomicU8,
+}
+
+const CODEC_H264: u8 = 0;
+const CODEC_VP8: u8 = 1;
+
+/// The codec number for a codec name Discord sent, if we can show it.
+fn codec_from_name(name: &str) -> Option<u8> {
+    if name.eq_ignore_ascii_case("H264") {
+        Some(CODEC_H264)
+    } else if name.eq_ignore_ascii_case("VP8") && crate::vp8::available() {
+        Some(CODEC_VP8)
+    } else {
+        None
+    }
 }
 
 /// Where the stream's sound goes: 48 kHz interleaved stereo samples.
@@ -242,14 +258,20 @@ async fn session(
                                 };
                                 let (socket, address, port) = discover(&r).await?;
                                 udp = Some(socket);
+                                let mut codecs = vec![
+                                    json!({ "name": "opus", "type": "audio", "priority": 1000, "payload_type": rtp::OPUS_PT }),
+                                    json!({ "name": "H264", "type": "video", "priority": 1000, "payload_type": rtp::VIDEO_PT,
+                                            "rtx_payload_type": rtp::RTX_PT, "encode": false, "decode": true }),
+                                ];
+                                // VP8 only with libvpx, and after H.264.
+                                if crate::vp8::available() {
+                                    codecs.push(json!({ "name": "VP8", "type": "video", "priority": 2000, "payload_type": crate::vp8::VP8_PT,
+                                                        "rtx_payload_type": crate::vp8::VP8_RTX_PT, "encode": false, "decode": true }));
+                                }
                                 out.push(Out::Json(json!({ "op": 1, "d": {
                                     "protocol": "udp",
                                     "data": { "address": address, "port": port, "mode": MODE },
-                                    "codecs": [
-                                        { "name": "opus", "type": "audio", "priority": 1000, "payload_type": rtp::OPUS_PT },
-                                        { "name": "H264", "type": "video", "priority": 1000, "payload_type": rtp::VIDEO_PT,
-                                          "rtx_payload_type": rtp::RTX_PT, "encode": false, "decode": true },
-                                    ],
+                                    "codecs": codecs,
                                     "rtc_connection_id": uuid::Uuid::new_v4().to_string(),
                                 }})));
                                 ready = Some(r);
@@ -259,8 +281,11 @@ async fn session(
                                 if d["mode"].as_str() != Some(MODE) {
                                     return Err(format!("unexpected encryption mode {}", d["mode"]));
                                 }
-                                if let Some(codec) = d["video_codec"].as_str().filter(|c| !c.eq_ignore_ascii_case("H264")) {
-                                    return Err(format!("this stream uses {codec} video, which chinwag can't show yet"));
+                                if let Some(name) = d["video_codec"].as_str() {
+                                    let Some(codec) = codec_from_name(name) else {
+                                        return Err(unsupported(name));
+                                    };
+                                    ssrcs.codec.store(codec, Ordering::Relaxed);
                                 }
                                 let secret: Vec<u8> = d["secret_key"].as_array().map(|a| a.iter().filter_map(|b| b.as_u64()).map(|b| b as u8).collect()).unwrap_or_default();
                                 let version = d["dave_protocol_version"].as_u64().unwrap_or(0) as u16;
@@ -315,6 +340,17 @@ async fn session(
                                 let was_paused = shared.paused.swap(!active, Ordering::Relaxed);
                                 if was_paused != !active {
                                     let _ = events.send(WatchEvent::Paused(!active));
+                                }
+                            }
+                            // Session update: the video codec can change mid-stream.
+                            14 => {
+                                if let Some(name) = d["video_codec"].as_str() {
+                                    let Some(codec) = codec_from_name(name) else {
+                                        return Err(unsupported(name));
+                                    };
+                                    tracing::info!(codec = name, "stream video codec changed");
+                                    ssrcs.codec.store(codec, Ordering::Relaxed);
+                                    shared.keyframe.store(true, Ordering::Relaxed);
                                 }
                             }
                             11 => {
@@ -404,6 +440,60 @@ async fn session(
     }
 }
 
+fn unsupported(codec: &str) -> String {
+    if codec.eq_ignore_ascii_case("VP8") {
+        "this stream uses VP8 video; install libvpx to watch it".into()
+    } else {
+        format!("this stream uses {codec} video, which chinwag can't show yet")
+    }
+}
+
+/// Decodes whichever codec the stream uses.
+enum Decoder {
+    H264(openh264::decoder::Decoder),
+    Vp8(crate::vp8::Vp8Decoder),
+}
+
+impl Decoder {
+    fn new(codec: u8) -> Result<Self, String> {
+        Ok(match codec {
+            CODEC_VP8 => Decoder::Vp8(crate::vp8::Vp8Decoder::new()?),
+            _ => Decoder::H264(openh264::decoder::Decoder::new().map_err(|e| format!("H.264 decoder: {e}"))?),
+        })
+    }
+
+    fn codec(&self) -> u8 {
+        match self {
+            Decoder::H264(_) => CODEC_H264,
+            Decoder::Vp8(_) => CODEC_VP8,
+        }
+    }
+
+    /// The frame (from RTP payloads) as (width, height, RGBA), after DAVE.
+    fn assemble(&self, payloads: &[Vec<u8>]) -> Vec<u8> {
+        match self {
+            Decoder::H264(_) => h264_frame(payloads),
+            Decoder::Vp8(_) => crate::vp8::vp8_frame(payloads),
+        }
+    }
+
+    fn decode(&mut self, frame: &[u8]) -> Result<Option<(usize, usize, Vec<u8>)>, String> {
+        match self {
+            Decoder::H264(d) => match d.decode(frame) {
+                Ok(Some(yuv)) => {
+                    let (w, h) = yuv.dimensions();
+                    let mut rgba = vec![0u8; w * h * 4];
+                    yuv.write_rgba8(&mut rgba);
+                    Ok(Some((w, h, rgba)))
+                }
+                Ok(None) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            },
+            Decoder::Vp8(d) => d.decode(frame),
+        }
+    }
+}
+
 struct Receiver {
     socket: UdpSocket,
     transport: Transport,
@@ -431,10 +521,10 @@ impl Receiver {
 /// The receive thread: UDP -> decrypt -> reorder -> H.264 -> DAVE -> decode.
 fn receive(mut r: Receiver) {
     let _ = r.socket.set_read_timeout(Some(Duration::from_millis(20)));
-    let mut decoder = match openh264::decoder::Decoder::new() {
+    let mut decoder = match Decoder::new(r.ssrcs.codec.load(Ordering::Relaxed)) {
         Ok(d) => d,
         Err(e) => {
-            let _ = r.events.send(WatchEvent::Failed(format!("H.264 decoder: {e}")));
+            let _ = r.events.send(WatchEvent::Failed(e));
             return;
         }
     };
@@ -458,6 +548,18 @@ fn receive(mut r: Receiver) {
             // A new (or first) video SSRC: start over.
             current_video = video;
             asm = Assembler::default();
+        }
+        let codec = r.ssrcs.codec.load(Ordering::Relaxed);
+        if codec != decoder.codec() {
+            match Decoder::new(codec) {
+                Ok(d) => decoder = d,
+                Err(e) => {
+                    let _ = r.events.send(WatchEvent::Failed(e));
+                    return;
+                }
+            }
+            asm = Assembler::default();
+            r.shared.keyframe.store(true, Ordering::Relaxed);
         }
         // Keyframe requests: at the start, after losses, and after DAVE changes.
         let want_key = r.shared.keyframe.load(Ordering::Relaxed) || !decoded_any;
@@ -547,17 +649,14 @@ fn receive(mut r: Receiver) {
                 Pop::Nothing => break,
                 Pop::Lost => r.shared.keyframe.store(true, Ordering::Relaxed),
                 Pop::Frame { payloads, .. } => {
-                    let annexb = h264_frame(&payloads);
-                    let Some(frame) = dave_decrypt(&r.shared, r.streamer, MediaType::VIDEO, annexb) else {
+                    let assembled = decoder.assemble(&payloads);
+                    let Some(frame) = dave_decrypt(&r.shared, r.streamer, MediaType::VIDEO, assembled) else {
                         dropped += 1;
                         r.shared.keyframe.store(true, Ordering::Relaxed);
                         continue;
                     };
                     match decoder.decode(&frame) {
-                        Ok(Some(yuv)) => {
-                            let (w, h) = yuv.dimensions();
-                            let mut rgba = vec![0u8; w * h * 4];
-                            yuv.write_rgba8(&mut rgba);
+                        Ok(Some((w, h, rgba))) => {
                             decoded += 1;
                             decoded_any = true;
                             if (w, h) != size {
@@ -568,7 +667,7 @@ fn receive(mut r: Receiver) {
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            tracing::debug!("H.264 decode error: {e}");
+                            tracing::debug!("video decode error: {e}");
                             r.shared.keyframe.store(true, Ordering::Relaxed);
                         }
                     }
@@ -713,5 +812,81 @@ mod tests {
         let heard = lock(&heard);
         assert!(heard.len() > 960 * 2 * 40, "stream sound decoded: {} samples", heard.len());
         assert!(heard.iter().any(|s| s.abs() > 0.1), "the tone is audible");
+    }
+
+    #[test]
+    fn loopback_vp8_stream() {
+        if !crate::vp8::available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("chinwag-vp8-loop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ivf = dir.join("t.ivf");
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=30"])
+            .args(["-frames:v", "30", "-c:v", "libvpx", "-b:v", "500k", "-g", "10"])
+            .arg(&ivf)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return;
+        }
+        let data = std::fs::read(&ivf).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let rx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx_sock.connect(tx_sock.local_addr().unwrap()).unwrap();
+        tx_sock.connect(rx_sock.local_addr().unwrap()).unwrap();
+        let key = [6u8; 32];
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            keyframe: AtomicBool::new(true),
+            keyframe_interval_ms: AtomicU32::new(0),
+            dave: Mutex::new(Dave::default()),
+        });
+        let frames = Arc::new(FrameSlot::default());
+        let ssrcs = Arc::new(Ssrcs::default());
+        ssrcs.video.store(2000, Ordering::Relaxed);
+        ssrcs.codec.store(CODEC_VP8, Ordering::Relaxed);
+        let (etx, _erx) = mpsc::unbounded_channel();
+        let recv = Receiver {
+            socket: rx_sock,
+            transport: Transport::new(&key, 0).unwrap(),
+            own_ssrc: 7,
+            streamer: 1,
+            ssrcs,
+            shared: shared.clone(),
+            frames: frames.clone(),
+            events: etx,
+            audio_out: None,
+        };
+        let handle = std::thread::spawn(move || receive(recv));
+        let mut tx = Transport::new(&key, 50).unwrap();
+        let mut seq = 10u16;
+        let mut off = u16::from_le_bytes([data[6], data[7]]) as usize;
+        let mut i = 0u32;
+        while off + 12 <= data.len() {
+            let len = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+            let chunks = crate::vp8::packetize_vp8(&data[off + 12..off + 12 + len], 300, i as u16);
+            off += 12 + len;
+            let last = chunks.len() - 1;
+            for (k, c) in chunks.into_iter().enumerate() {
+                seq = seq.wrapping_add(1);
+                let pkt = rtp::video_packet(&mut tx, k == last, seq, i * 3000, 2000, &c);
+                tx_sock.send(&pkt).unwrap();
+            }
+            i += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        shared.stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        let f = frames.latest().expect("decoded VP8 pictures");
+        assert_eq!((f.width, f.height), (320, 180));
+        // The first frame is skipped (no frame boundary seen yet); keyframes
+        // every 10 frames let decoding start soon after.
+        assert!(frames.counter() >= 15, "decoded {}", frames.counter());
     }
 }

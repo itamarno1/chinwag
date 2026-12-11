@@ -16,6 +16,7 @@ mod gateway;
 mod media;
 pub mod rtp;
 pub mod source;
+pub mod vp8;
 pub mod watch;
 
 pub use audio::{AudioSource, TestTone};

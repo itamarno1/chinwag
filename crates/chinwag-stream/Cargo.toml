@@ -16,6 +16,8 @@ capture = ["dep:ashpd", "dep:pipewire"]
 ashpd = { version = "0.13.6", default-features = false, features = ["tokio", "screencast"] , optional = true }
 aws-lc-rs = "1.19"
 davey = "0.1.5"
+# libvpx (VP8) is loaded at runtime, so it's optional.
+libloading = "0.8"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 openh264 = "0.9"
 # Same Opus binding songbird uses (chinwag-voice), so no second libopus.

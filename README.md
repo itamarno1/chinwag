@@ -43,8 +43,10 @@ Alpha. What works:
   separate window, inside chinwag, or both (setting "Watch streams in"; `V`
   shows or hides it inside chinwag). Inside chinwag the picture uses the
   kitty graphics protocol (kitty, Ghostty, WezTerm, Konsole…) or coloured
-  half-block characters in any other terminal. `W` (or closing the window) stops. H.264 streams only
-  for now. The stream's sound plays through your call audio.
+  half-block characters in any other terminal. `W` (or closing the window) stops.
+  H.264 and VP8 streams work (VP8 needs libvpx, which most desktops have);
+  AV1 and VP9 streams don't yet. The stream's sound
+  plays through your call audio.
 - **Quick switcher (Ctrl+K):** jump to any channel, DM or server by typing
   part of its name. Start with `@`, `#` or `*` to search only DMs,
   channels or servers.
@@ -59,7 +61,7 @@ Alpha. What works:
   and speakers, joining voice muted, stream quality and notifications. See
   [Settings](#settings).
 
-Not yet: VP8/AV1 streams, DM calls, camera,
+Not yet: AV1/VP9 streams, DM calls, camera,
 captcha prompts, threads and forum channels, member list,
 reactions, image previews, server folders.
 
