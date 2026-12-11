@@ -30,7 +30,8 @@ jobs:
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: test
-    runs-on: ubuntu-latest
+    # Pinned: the glibc here is the oldest the release binaries run on.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -39,18 +40,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libopus-dev libpipewire-0.3-dev libclang-dev pkg-config
       - name: Build
         run: cargo build --release --locked -p chinwag
-      - name: Package
-        run: |
-          name="chinwag-${GITHUB_REF_NAME}-x86_64-linux"
-          mkdir "$name"
-          cp target/release/chinwag README.md LICENSE "$name/"
-          tar czf "$name.tar.gz" "$name"
-          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Package (.tar.xz and AppImage)
+        run: packaging/package.sh "$GITHUB_REF_NAME"
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" chinwag-*.tar.gz chinwag-*.sha256 \
+          gh release create "$GITHUB_REF_NAME" dist/chinwag-* dist/SHA256SUMS \
             --title "chinwag $GITHUB_REF_NAME" --generate-notes "${flags[@]}"

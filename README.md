@@ -67,12 +67,21 @@ reactions, image previews, server folders.
 
 ## Install
 
-Download the latest build from
-[Releases](https://github.com/itamarno1/chinwag/releases), extract it and run
-`./chinwag`.
+Each [release](https://github.com/itamarno1/chinwag/releases) has two
+downloads for x86_64 Linux (glibc 2.39 or newer: Arch, Fedora 40+, Ubuntu
+24.04+ and similar):
 
-chinwag uses the system's `libopus`, ALSA (`libasound`, which PipeWire and
-PulseAudio provide on most desktops) and `libpipewire` (screen sharing).
+- **AppImage:** `chmod +x chinwag-*.AppImage` and run it in a terminal.
+  It brings its own Opus; PipeWire and ALSA come from your system.
+- **`.tar.xz`:** extract it and run `./chinwag`, or put `chinwag` somewhere
+  in your `PATH` (e.g. `~/.local/bin`). It uses the system's `libopus`,
+  ALSA (`libasound`) and `libpipewire`.
+
+On Arch, `packaging/arch/PKGBUILD` installs the release as a package:
+`makepkg -si` in that folder.
+
+libvpx is optional (watching VP8 streams), as is xdg-desktop-portal
+(screen sharing).
 
 Or build it yourself (Rust 1.89 or newer, plus the `libopus`, `alsa-lib` and
 `pipewire` development packages and `clang`):

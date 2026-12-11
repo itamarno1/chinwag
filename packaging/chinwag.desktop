@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=chinwag
+GenericName=Discord client
+Comment=A lightweight terminal client for Discord
+Exec=chinwag
+Icon=chinwag
+Terminal=true
+Categories=Network;InstantMessaging;Chat;
+Keywords=discord;chat;voice;

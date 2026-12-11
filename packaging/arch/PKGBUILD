@@ -1,0 +1,28 @@
+# Maintainer: itamarno1 <https://github.com/itamarno1>
+# Installs the prebuilt release binary. Build and install with: makepkg -si
+pkgname=chinwag-bin
+# pkgver can't contain "-": tag v0.1.0-alpha.6 is pkgver 0.1.0alpha6.
+pkgver=0.1.0alpha6
+_tag=v0.1.0-alpha.6
+pkgrel=1
+pkgdesc="A lightweight, open-source terminal client for Discord"
+arch=('x86_64')
+url="https://github.com/itamarno1/chinwag"
+license=('GPL-3.0-or-later')
+depends=('alsa-lib' 'gcc-libs' 'glibc' 'opus' 'pipewire')
+optdepends=(
+    'libvpx: watching VP8 streams'
+    'xdg-desktop-portal: screen sharing (Go Live)'
+    'libsecret: keeping the login in the keyring (or any Secret Service provider)'
+)
+provides=('chinwag')
+conflicts=('chinwag')
+source=("$url/releases/download/$_tag/chinwag-$_tag-x86_64-linux.tar.xz")
+sha256sums=('SKIP')
+
+package() {
+    cd "chinwag-$_tag-x86_64-linux"
+    install -Dm755 chinwag "$pkgdir/usr/bin/chinwag"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/chinwag/README.md"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
